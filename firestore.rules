@@ -1,0 +1,59 @@
+rules_version = '2';
+
+// Assumed Data Model (all collections are flat, owner-scoped, and written exclusively by the verified Express Admin SDK backend):
+// - upgradeProjects/{projectId}: ownerId (string, required), name (string <= 160), sourceType ('url'|'upload'), sourceUrl (string <= 500),
+//   domain (string <= 255), detectedPlatform (string <= 40), status ('crawled'|'generating'|'ready'|'failed'),
+//   brandProfile (map), designPreset (string), allowTrainingBots (bool), discoveredPages (list), selectedPagePaths (list),
+//   beforeAudit (map|null), afterAudit (map|null), changelog (list), autoRepairApplied (bool), autoRepairNotes (list),
+//   placeholderCount (number), createdAt (string), updatedAt (string)
+// - projectSnapshots/{snapshotId}: ownerId (string, required), projectId (string, required), path (string), url (string), title (string), html (string), createdAt (string)
+// - projectFiles/{fileId}: ownerId (string, required), projectId (string, required), filePath (string), kind ('html'|'css'|'root'|'doc'),
+//   pageUrl (string), pageTitle (string), content (string), version (number), updatedAt (string)
+// - projectAssets/{assetId}: ownerId (string, required), projectId (string, required), localPath (string), originalUrl (string),
+//   mimeType (string), role ('logo'|'hero'|'content'), alt (string), width (number), height (number), inlineDataBase64 (string, optional),
+//   fallbackSvg (string), createdAt (string)
+//
+// Access Matrix:
+// - upgradeProjects: get/list -> authenticated owner only (resource.data.ownerId == request.auth.uid); create/update/delete -> server Admin SDK only (client denied)
+// - projectSnapshots: get/list -> authenticated owner only (resource.data.ownerId == request.auth.uid); create/update/delete -> server Admin SDK only (client denied)
+// - projectFiles: get/list -> authenticated owner only (resource.data.ownerId == request.auth.uid); create/update/delete -> server Admin SDK only (client denied)
+// - projectAssets: get/list -> authenticated owner only (resource.data.ownerId == request.auth.uid); create/update/delete -> server Admin SDK only (client denied)
+// - All other paths: denied by default
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isDocOwner() {
+      return isAuthenticated()
+        && resource.data.ownerId is string
+        && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /upgradeProjects/{projectId} {
+      allow get, list: if isDocOwner();
+      allow create, update, delete: if false;
+    }
+
+    match /projectSnapshots/{snapshotId} {
+      allow get, list: if isDocOwner();
+      allow create, update, delete: if false;
+    }
+
+    match /projectFiles/{fileId} {
+      allow get, list: if isDocOwner();
+      allow create, update, delete: if false;
+    }
+
+    match /projectAssets/{assetId} {
+      allow get, list: if isDocOwner();
+      allow create, update, delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

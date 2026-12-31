@@ -1,0 +1,236 @@
+{
+  "entities": {
+    "UpgradeProject": {
+      "title": "Upgrade Project",
+      "description": "A user-owned website upgrade project storing source metadata, brand profile, before/after SEO/AEO/GEO audits, and upgrade changelog.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the project owner.",
+          "maxLength": 128
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the upgraded website project.",
+          "maxLength": 160
+        },
+        "sourceType": {
+          "type": "string",
+          "description": "Input method: url or upload.",
+          "pattern": "^(url|upload)$"
+        },
+        "sourceUrl": {
+          "type": "string",
+          "description": "Canonical origin URL of the source website.",
+          "maxLength": 500
+        },
+        "domain": {
+          "type": "string",
+          "description": "Hostname of the source website.",
+          "maxLength": 255
+        },
+        "detectedPlatform": {
+          "type": "string",
+          "description": "Detected hosting/CMS platform.",
+          "maxLength": 40
+        },
+        "status": {
+          "type": "string",
+          "description": "Current workflow state.",
+          "pattern": "^(crawled|generating|ready|failed)$"
+        },
+        "designPreset": {
+          "type": "string",
+          "description": "Selected visual design direction preset.",
+          "pattern": "^(clean_editorial|modern_saas|local_trust|bold_studio)$"
+        },
+        "allowTrainingBots": {
+          "type": "boolean",
+          "description": "Whether robots.txt permits AI training crawlers."
+        },
+        "placeholderCount": {
+          "type": "number",
+          "description": "Remaining editable placeholder markers in the upgraded bundle."
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO 8601 creation timestamp.",
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO 8601 last-update timestamp.",
+          "maxLength": 40
+        }
+      },
+      "required": ["ownerId", "name", "sourceType", "sourceUrl", "domain", "status", "createdAt", "updatedAt"]
+    },
+    "ProjectSnapshot": {
+      "title": "Project Snapshot",
+      "description": "Original crawled or uploaded HTML snapshot for a single source page (used for Before preview and rebuild grounding).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the snapshot owner.",
+          "maxLength": 128
+        },
+        "projectId": {
+          "type": "string",
+          "description": "Parent UpgradeProject document ID.",
+          "maxLength": 128
+        },
+        "path": {
+          "type": "string",
+          "description": "Normalized URL pathname of the source page.",
+          "maxLength": 300
+        },
+        "url": {
+          "type": "string",
+          "description": "Full source URL of the page.",
+          "maxLength": 600
+        },
+        "title": {
+          "type": "string",
+          "description": "Original page title.",
+          "maxLength": 300
+        },
+        "html": {
+          "type": "string",
+          "description": "Sanitized/capped raw source HTML for before-preview.",
+          "maxLength": 300000
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO 8601 creation timestamp.",
+          "maxLength": 40
+        }
+      },
+      "required": ["ownerId", "projectId", "path", "url", "html", "createdAt"]
+    },
+    "ProjectFile": {
+      "title": "Project File",
+      "description": "Generated and editable file belonging to the upgraded static website bundle.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the file owner.",
+          "maxLength": 128
+        },
+        "projectId": {
+          "type": "string",
+          "description": "Parent UpgradeProject document ID.",
+          "maxLength": 128
+        },
+        "filePath": {
+          "type": "string",
+          "description": "Relative path inside the static site bundle.",
+          "maxLength": 240
+        },
+        "kind": {
+          "type": "string",
+          "description": "File category.",
+          "pattern": "^(html|css|root|doc)$"
+        },
+        "pageUrl": {
+          "type": "string",
+          "description": "Canonical URL represented by this file (for HTML pages).",
+          "maxLength": 600
+        },
+        "pageTitle": {
+          "type": "string",
+          "description": "Display label for the file in the studio.",
+          "maxLength": 200
+        },
+        "content": {
+          "type": "string",
+          "description": "UTF-8 file content.",
+          "maxLength": 400000
+        },
+        "version": {
+          "type": "number",
+          "description": "Monotonically increasing revision number."
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO 8601 update timestamp.",
+          "maxLength": 40
+        }
+      },
+      "required": ["ownerId", "projectId", "filePath", "kind", "content", "version", "updatedAt"]
+    },
+    "ProjectAsset": {
+      "title": "Project Asset",
+      "description": "Image asset manifest entry with SEO alt text, optional uploaded inline base64 data, and deterministic SVG fallback.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the asset owner.",
+          "maxLength": 128
+        },
+        "projectId": {
+          "type": "string",
+          "description": "Parent UpgradeProject document ID.",
+          "maxLength": 128
+        },
+        "localPath": {
+          "type": "string",
+          "description": "Target relative asset path inside the exported ZIP.",
+          "maxLength": 240
+        },
+        "originalUrl": {
+          "type": "string",
+          "description": "Source image URL if crawled from the web.",
+          "maxLength": 1000
+        },
+        "mimeType": {
+          "type": "string",
+          "description": "Detected MIME type.",
+          "maxLength": 80
+        },
+        "role": {
+          "type": "string",
+          "description": "Visual role on the site.",
+          "pattern": "^(logo|hero|content)$"
+        },
+        "alt": {
+          "type": "string",
+          "description": "SEO-optimized descriptive alt text.",
+          "maxLength": 300
+        },
+        "fallbackSvg": {
+          "type": "string",
+          "description": "Clean inline SVG fallback if remote download is blocked.",
+          "maxLength": 20000
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO 8601 creation timestamp.",
+          "maxLength": 40
+        }
+      },
+      "required": ["ownerId", "projectId", "localPath", "mimeType", "role", "alt", "fallbackSvg", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/upgradeProjects/{projectId}": {
+      "schema": "UpgradeProject",
+      "description": "Owner-scoped website upgrade projects (written by backend Admin SDK, readable by owner)."
+    },
+    "/projectSnapshots/{snapshotId}": {
+      "schema": "ProjectSnapshot",
+      "description": "Owner-scoped original HTML snapshots per crawled/uploaded page (written by backend Admin SDK)."
+    },
+    "/projectFiles/{fileId}": {
+      "schema": "ProjectFile",
+      "description": "Owner-scoped upgraded HTML, CSS, robots.txt, sitemap.xml, llms.txt, and deploy doc files (written by backend Admin SDK)."
+    },
+    "/projectAssets/{assetId}": {
+      "schema": "ProjectAsset",
+      "description": "Owner-scoped image asset manifests and safe inline uploads (written by backend Admin SDK)."
+    }
+  }
+}
