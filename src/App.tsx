@@ -54,10 +54,21 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [byokGemini, setByokGemini] = useState('');
   const [byokSaved, setByokSaved] = useState(false);
+  const [serverAiConfigured, setServerAiConfigured] = useState(true);
   const [toastError, setToastError] = useState<string | null>(null);
 
   useEffect(() => {
     setByokGemini(loadByokKeys().gemini);
+    fetch('/api/health')
+      .then((r) => r.json())
+      .then((data: { aiConfigured?: boolean }) => {
+        if (typeof data.aiConfigured === 'boolean') {
+          setServerAiConfigured(data.aiConfigured);
+        }
+      })
+      .catch(() => {
+        // ignore health check error
+      });
   }, []);
 
   // Strictly gate Firestore realtime subscriptions behind authenticated user
@@ -363,6 +374,8 @@ export default function App() {
             <ConfigureUpgradeView
               key={activeProject.id}
               project={activeProject}
+              aiAvailable={serverAiConfigured || Boolean(byokGemini.trim())}
+              onOpenSettings={() => setShowSettings(true)}
               onUpgradeComplete={() => {
                 setReconfiguring(false);
               }}

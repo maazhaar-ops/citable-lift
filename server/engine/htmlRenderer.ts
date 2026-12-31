@@ -1,4 +1,5 @@
-import type { BrandProfile, NavLinkItem, UpgradedPageBlueprint } from '../../shared/types.js';
+import type { BrandProfile, UpgradedPageBlueprint } from '../../shared/types.js';
+import { LEGAL_PATH_RE } from './crawler.js';
 import { buildGoogleFontsLink } from './designSystem.js';
 
 function escapeHtml(text: string): string {
@@ -21,12 +22,12 @@ function escapeXml(text: string): string {
 
 export function clampSeoTitle(rawTitle: string, brandName: string): string {
   let t = rawTitle.replace(/\s+/g, ' ').trim();
-  if (!t) t = `${brandName} — Official Overview & Guide`;
+  if (!t) t = `${brandName} — Official Services & Guide`;
   if (t.length < 28) {
-    t = `${t} | ${brandName} Guide`;
+    t = `${t} | ${brandName}`;
   }
   if (t.length < 28) {
-    t = `${t} — Verified Overview`;
+    t = `${t} — Local Specialist`;
   }
   if (t.length > 62) {
     t = `${t.slice(0, 59).replace(/\s+\S*$/, '').trim()}`;
@@ -39,7 +40,7 @@ export function clampMetaDescription(rawDesc: string, brandName: string, fallbac
   let d = rawDesc.replace(/\s+/g, ' ').trim();
   if (d.length < 105) {
     const extra = fallbackSummary.replace(/\s+/g, ' ').trim();
-    d = `${d} ${extra} Explore clear answers, comparisons, and verified details from ${brandName}.`.replace(/\s+/g, ' ').trim();
+    d = `${d} ${extra} Explore transparent details, services, and answers from ${brandName}.`.replace(/\s+/g, ' ').trim();
   }
   if (d.length > 158) {
     d = d.slice(0, 155).replace(/\s+\S*$/, '').trim();
@@ -55,8 +56,8 @@ export function clampAnswerFirstParagraph(rawText: string, brandName: string, su
     .trim();
   let words = cleaned.split(/\s+/).filter(Boolean);
 
-  if (words.length < 28) {
-    cleaned = `${cleaned} ${brandName} focuses on delivering clear outcomes with transparent pricing, practical steps, and verifiable support. ${summary}`
+  if (words.length < 26) {
+    cleaned = `${cleaned} ${summary} ${brandName} focuses on fast response, clear pricing, and dependable local service.`
       .replace(/\s+/g, ' ')
       .trim();
     words = cleaned.split(/\s+/).filter(Boolean);
@@ -89,6 +90,10 @@ export function canonicalUrlForPath(origin: string, urlPath: string): string {
   const cleanPath = urlPath.startsWith('/') ? urlPath : `/${urlPath}`;
   if (cleanPath === '/') return `${cleanOrigin}/`;
   return `${cleanOrigin}${cleanPath.replace(/\/$/, '')}/`;
+}
+
+function isPlaceholderLike(text: string): boolean {
+  return /\[Insert\s+/i.test(text);
 }
 
 export function renderUpgradedPageHtml(params: {
@@ -174,7 +179,7 @@ export function renderUpgradedPageHtml(params: {
     author: { '@id': `${origin.replace(/\/$/, '')}/#organization` },
     speakable: {
       '@type': 'SpeakableSpecification',
-      cssSelector: ['.answer-first-card', 'h1'],
+      cssSelector: ['.overview-band', 'h1'],
     },
   };
 
@@ -204,7 +209,10 @@ export function renderUpgradedPageHtml(params: {
     ? `${origin.replace(/\/$/, '')}/${heroAssetLocalPath}`
     : `${origin.replace(/\/$/, '')}/assets/images/hero-1.svg`;
 
-  const navHtml = navPages
+  // Keep top header nav super clean: max 5 primary links, zero privacy/terms clutter
+  const headerNavPages = navPages.filter((n) => !LEGAL_PATH_RE.test(n.path)).slice(0, 5);
+
+  const desktopNavHtml = headerNavPages
     .map((item) => {
       const href = resolveHrefFromFile(blueprint.filePath, item.filePath);
       const isCurrent = item.path === blueprint.path;
@@ -212,15 +220,44 @@ export function renderUpgradedPageHtml(params: {
     })
     .join('\n          ');
 
+  const mobileNavHtml = navPages
+    .filter((n) => !LEGAL_PATH_RE.test(n.path))
+    .map((item) => {
+      const href = resolveHrefFromFile(blueprint.filePath, item.filePath);
+      const isCurrent = item.path === blueprint.path;
+      return `<a href="${escapeHtml(href)}"${isCurrent ? ' aria-current="page"' : ''}>${escapeHtml(item.label)}</a>`;
+    })
+    .join('\n            ');
+
   const homeHref = resolveHrefFromFile(blueprint.filePath, 'index.html');
   const llmsHref = `${prefix}llms.txt`;
   const sitemapHref = `${prefix}sitemap.xml`;
   const robotsHref = `${prefix}robots.txt`;
   const cssHref = `${prefix}assets/styles.css`;
 
+  const initials =
+    brand.brandName
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((w) => w[0])
+      .join('')
+      .toUpperCase() || 'C';
+
   const logoHtml = logoAssetLocalPath
-    ? `<img src="${escapeHtml(`${prefix}${logoAssetLocalPath}`)}" alt="${escapeHtml(`${brand.brandName} logo`)}" width="140" height="36" loading="eager" />`
-    : `<span class="brand-dot" aria-hidden="true"></span>`;
+    ? `<img src="${escapeHtml(`${prefix}${logoAssetLocalPath}`)}" alt="${escapeHtml(`${brand.brandName} logo`)}" width="120" height="34" loading="eager" />`
+    : `<span class="brand-badge-icon" aria-hidden="true">${escapeHtml(initials)}</span>`;
+
+  const headerCtaHref = brand.contactPhone
+    ? `tel:${brand.contactPhone.replace(/[^+\d]/g, '')}`
+    : brand.contactEmail
+      ? `mailto:${brand.contactEmail}`
+      : '#faq';
+  const headerCtaLabel = brand.contactPhone
+    ? `Call ${brand.contactPhone}`
+    : brand.contactEmail
+      ? 'Get a Quote'
+      : 'Common Questions';
 
   const heroImgSrc = heroAssetLocalPath ? `${prefix}${heroAssetLocalPath}` : null;
 
@@ -233,40 +270,104 @@ export function renderUpgradedPageHtml(params: {
         </nav>`
       : '';
 
+  const resolveCtaHref = (raw: string): string => {
+    if (!raw || raw.startsWith('#') || raw.startsWith('mailto:') || raw.startsWith('tel:') || /^https?:\/\//i.test(raw)) {
+      return raw || '#overview';
+    }
+    const matched = navPages.find((n) => n.path === raw || n.path === raw.replace(/\/$/, ''));
+    return matched ? resolveHrefFromFile(blueprint.filePath, matched.filePath) : '#overview';
+  };
+
+  // Hero right column: verified real photo OR sleek quick-services & direct contact card (no duplicate bullets!)
+  const quickServices = navPages.filter((n) => n.path !== '/' && !LEGAL_PATH_RE.test(n.path)).slice(0, 4);
+  const heroRightHtml = heroImgSrc
+    ? `<div class="hero-media">
+              <img src="${escapeHtml(heroImgSrc)}" alt="${escapeHtml(blueprint.heroImageAlt || `${brand.brandName} service photo`)}" width="960" height="720" loading="eager" />
+            </div>`
+    : `<div class="hero-summary-panel">
+              <div class="hero-summary-title">${quickServices.length >= 2 ? 'Core Services' : `Why Choose ${escapeHtml(brand.brandName)}`}</div>
+              <ul class="hero-summary-list">
+                ${
+                  quickServices.length >= 2
+                    ? quickServices
+                        .map(
+                          (item) =>
+                            `<li><a class="hero-service-link" href="${escapeHtml(resolveHrefFromFile(blueprint.filePath, item.filePath))}"><span>${escapeHtml(item.label)}</span><span aria-hidden="true">→</span></a></li>`
+                        )
+                        .join('\n                ')
+                    : blueprint.keyTakeaways
+                        .slice(0, 3)
+                        .map(
+                          (t) =>
+                            `<li><span class="trust-check" aria-hidden="true">✓</span><span>${escapeHtml(t)}</span></li>`
+                        )
+                        .join('\n                ')
+                }
+              </ul>
+              ${
+                brand.contactPhone || brand.contactEmail
+                  ? `<div class="hero-contact-box">
+                ${brand.contactPhone ? `<a href="tel:${escapeHtml(brand.contactPhone.replace(/[^+\d]/g, ''))}">Direct Line: ${escapeHtml(brand.contactPhone)}</a>` : ''}
+                ${brand.contactEmail ? `<a href="mailto:${escapeHtml(brand.contactEmail)}">${escapeHtml(brand.contactEmail)}</a>` : ''}
+              </div>`
+                  : ''
+              }
+            </div>`;
+
+  // Filter out raw ugly [Insert ...] cards from the visual proof metrics strip
+  const cleanMetrics = blueprint.proofMetrics.filter(
+    (m) => m.value && !isPlaceholderLike(m.value) && !/mobile & ai-search ready/i.test(m.label)
+  );
+
+  const metricsHtml =
+    cleanMetrics.length > 0
+      ? `<section aria-label="Key highlights">
+          <div class="metrics-grid">
+            ${cleanMetrics
+              .map(
+                (m) => `
+            <div class="metric-card">
+              <div class="metric-value">${escapeHtml(m.value)}</div>
+              <div class="metric-label">${escapeHtml(m.label)}</div>
+              ${m.context && !isPlaceholderLike(m.context) ? `<div class="metric-context">${escapeHtml(m.context)}</div>` : ''}
+            </div>`
+              )
+              .join('\n')}
+          </div>
+        </section>`
+      : '';
+
   const sectionsHtml = blueprint.sections
     .map(
-      (sec) => `
+      (sec, idx) => `
           <div class="info-card">
+            <span class="info-card-step" aria-hidden="true">0${idx + 1}</span>
             <h2>${escapeHtml(sec.questionHeading)}</h2>
             <p>${escapeHtml(sec.introParagraph)}</p>
             <ul>
               ${sec.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join('\n              ')}
             </ul>
-            ${sec.calloutStat ? `<div class="stat-callout">${escapeHtml(sec.calloutStat)}</div>` : ''}
+            ${sec.calloutStat && !isPlaceholderLike(sec.calloutStat) ? `<div class="stat-callout">${escapeHtml(sec.calloutStat)}</div>` : ''}
           </div>`
     )
     .join('\n');
 
-  const metricsHtml = blueprint.proofMetrics
-    .map(
-      (m) => `
-          <div class="metric-card">
-            <div class="metric-value">${escapeHtml(m.value)}</div>
-            <div class="metric-label">${escapeHtml(m.label)}</div>
-            <div class="metric-context">${escapeHtml(m.context)}</div>
-          </div>`
-    )
-    .join('\n');
+  const tableCols =
+    blueprint.comparisonTable.columns.length >= 2
+      ? blueprint.comparisonTable.columns
+      : ['Feature', brand.brandName, 'What to Expect'];
+  const tableRows =
+    blueprint.comparisonTable.rows.length > 0
+      ? blueprint.comparisonTable.rows
+      : [
+          ['Response & Clarity', 'Direct communication and clear scope', 'Transparent timelines'],
+          ['Quality Assurance', 'Verified workmanship & support', 'Dependable follow-through'],
+        ];
 
-  const tableCols = blueprint.comparisonTable.columns.length >= 2
-    ? blueprint.comparisonTable.columns
-    : ['Criteria', brand.brandName, 'Typical Alternative'];
-  const tableRows = blueprint.comparisonTable.rows.length > 0
-    ? blueprint.comparisonTable.rows
-    : [
-        ['Setup Clarity', 'Clear step-by-step guidance', 'Fragmented documentation'],
-        ['Support', 'Direct responsive help', 'Slow ticket queues'],
-      ];
+  const validQuote =
+    blueprint.quote?.text &&
+    !isPlaceholderLike(blueprint.quote.text) &&
+    !isPlaceholderLike(blueprint.quote.author);
 
   const citationsHtml = blueprint.citations
     .filter((c) => /^https?:\/\//i.test(c.url))
@@ -280,7 +381,7 @@ export function renderUpgradedPageHtml(params: {
     .map(
       (faq, idx) => `
           <details class="faq-item"${idx === 0 ? ' open' : ''}>
-            <summary><h3>${escapeHtml(faq.question)}</h3></summary>
+            <summary><h3 class="faq-q">${escapeHtml(faq.question)}</h3></summary>
             <p class="faq-answer">${escapeHtml(faq.answer)}</p>
           </details>`
     )
@@ -298,14 +399,6 @@ export function renderUpgradedPageHtml(params: {
       return `<li><a href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">${escapeHtml(hostLabel)}</a></li>`;
     })
     .join('\n            ');
-
-  const resolveCtaHref = (raw: string): string => {
-    if (!raw || raw.startsWith('#') || raw.startsWith('mailto:') || raw.startsWith('tel:') || /^https?:\/\//i.test(raw)) {
-      return raw || '#faq';
-    }
-    const matched = navPages.find((n) => n.path === raw || n.path === raw.replace(/\/$/, ''));
-    return matched ? resolveHrefFromFile(blueprint.filePath, matched.filePath) : '#answer-summary';
-  };
 
   return `<!doctype html>
 <html lang="en">
@@ -326,6 +419,7 @@ export function renderUpgradedPageHtml(params: {
   <meta name="twitter:title" content="${escapeHtml(safeTitle)}" />
   <meta name="twitter:description" content="${escapeHtml(safeDesc)}" />
   <meta property="article:modified_time" content="${escapeHtml(updatedDateIso)}" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f172a'/%3E%3Ccircle cx='22' cy='10' r='5' fill='%23f59e0b'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="${escapeHtml(fontsUrl)}" />
@@ -343,9 +437,20 @@ ${JSON.stringify(jsonLdGraph, null, 2)}
         ${logoHtml}
         <span>${escapeHtml(brand.brandName)}</span>
       </a>
-      <nav class="primary-nav" aria-label="Primary navigation">
-        ${navHtml}
+
+      <nav class="desktop-nav" aria-label="Primary navigation">
+        ${desktopNavHtml}
       </nav>
+
+      <a class="header-cta" href="${escapeHtml(headerCtaHref)}">${escapeHtml(headerCtaLabel)}</a>
+
+      <details class="mobile-menu">
+        <summary aria-label="Toggle navigation menu">Menu ☰</summary>
+        <nav class="mobile-menu-panel" aria-label="Mobile navigation">
+          ${mobileNavHtml}
+          <a class="mobile-cta" href="${escapeHtml(headerCtaHref)}">${escapeHtml(headerCtaLabel)}</a>
+        </nav>
+      </details>
     </div>
   </header>
 
@@ -363,45 +468,46 @@ ${JSON.stringify(jsonLdGraph, null, 2)}
                 <a class="btn btn-primary" href="${escapeHtml(resolveCtaHref(blueprint.primaryCtaHref))}">${escapeHtml(blueprint.primaryCtaLabel)}</a>
                 <a class="btn btn-secondary" href="${escapeHtml(resolveCtaHref(blueprint.secondaryCtaHref))}">${escapeHtml(blueprint.secondaryCtaLabel)}</a>
               </div>
-              <div class="freshness-bar">
-                <span>Published by <strong>${escapeHtml(brand.brandName)}</strong></span>
-                <span>Last updated <time datetime="${escapeHtml(dateOnly)}">${escapeHtml(dateOnly)}</time></span>
+              <div class="hero-trust-strip">
+                ${blueprint.keyTakeaways
+                  .slice(0, 3)
+                  .map(
+                    (t) =>
+                      `<span class="hero-trust-item"><span class="trust-check" aria-hidden="true">✓</span> ${escapeHtml(t.length > 56 ? t.slice(0, 56).replace(/\s+\S*$/, '') : t)}</span>`
+                  )
+                  .join('\n                ')}
               </div>
             </div>
-            ${
-              heroImgSrc
-                ? `<div class="hero-media">
-              <img src="${escapeHtml(heroImgSrc)}" alt="${escapeHtml(blueprint.heroImageAlt || `${brand.brandName} visual overview`)}" width="960" height="600" loading="eager" />
-            </div>`
-                : ''
-            }
+            ${heroRightHtml}
           </div>
         </div>
       </section>
 
       <div class="container">
-        <section id="answer-summary" class="answer-first-card" aria-labelledby="answer-heading">
-          <span class="answer-badge">Direct Answer</span>
-          <h2 id="answer-heading">${escapeHtml(blueprint.answerFirstHeading)}</h2>
-          <p class="answer-first-copy">${escapeHtml(safeAnswerFirst)}</p>
-          <ul class="takeaway-list">
-            ${blueprint.keyTakeaways.map((item) => `<li>${escapeHtml(item)}</li>`).join('\n            ')}
-          </ul>
-        </section>
-
-        <section aria-label="Key facts and metrics">
-          <div class="metrics-grid">
-            ${metricsHtml}
+        <section id="overview" class="overview-band" aria-labelledby="overview-heading">
+          <div>
+            <span class="section-kicker">At a Glance</span>
+            <h2 id="overview-heading">${escapeHtml(blueprint.answerFirstHeading)}</h2>
+            <p class="answer-first-copy">${escapeHtml(safeAnswerFirst)}</p>
+          </div>
+          <div class="overview-highlights">
+            <div class="overview-highlights-title">Key Takeaways</div>
+            <ul class="takeaway-list">
+              ${blueprint.keyTakeaways.map((item) => `<li>${escapeHtml(item)}</li>`).join('\n              ')}
+            </ul>
           </div>
         </section>
 
-        <section class="content-section" aria-label="Detailed guide">
+        ${metricsHtml}
+
+        <section class="content-section" aria-label="Services and process">
           <div class="section-card-grid">
             ${sectionsHtml}
           </div>
         </section>
 
         <section id="comparison" class="content-section" aria-labelledby="comparison-heading">
+          <span class="section-kicker">Side-by-Side Overview</span>
           <h2 id="comparison-heading">${escapeHtml(blueprint.comparisonTable.heading)}</h2>
           <div class="table-wrap">
             <table>
@@ -415,7 +521,7 @@ ${JSON.stringify(jsonLdGraph, null, 2)}
                 ${tableRows
                   .map(
                     (row) =>
-                      `<tr>${tableCols.map((_, i) => `<td>${escapeHtml(row[i] || '—')}</td>`).join('')}</tr>`
+                      `<tr>${tableCols.map((col, i) => `<td data-label="${escapeHtml(col)}">${escapeHtml(row[i] || '—')}</td>`).join('')}</tr>`
                   )
                   .join('\n                ')}
               </tbody>
@@ -423,23 +529,35 @@ ${JSON.stringify(jsonLdGraph, null, 2)}
           </div>
         </section>
 
-        <section class="content-section" aria-labelledby="proof-heading">
-          <h2 id="proof-heading">What do customers and trusted sources say about ${escapeHtml(brand.brandName)}?</h2>
-          <blockquote class="quote-block">
+        ${
+          validQuote || citationsHtml
+            ? `<section class="content-section" aria-labelledby="trust-heading">
+          <span class="section-kicker">Trust &amp; Standards</span>
+          <h2 id="trust-heading">${validQuote ? `What customers say about ${escapeHtml(brand.brandName)}` : `Quality standards &amp; helpful resources`}</h2>
+          ${
+            validQuote
+              ? `<blockquote class="quote-block">
             <p>“${escapeHtml(blueprint.quote.text.replace(/^["“]|["”]$/g, ''))}”</p>
             <footer>— ${escapeHtml(blueprint.quote.author)}${blueprint.quote.role ? `, ${escapeHtml(blueprint.quote.role)}` : ''}</footer>
-          </blockquote>
-          ${
-            citationsHtml
-              ? `<h3>References &amp; Supporting Resources</h3>
-          <ul class="citations-list">
-            ${citationsHtml}
-          </ul>`
+          </blockquote>`
               : ''
           }
-        </section>
+          ${
+            citationsHtml
+              ? `<div class="citations-box">
+            <h3>Standards &amp; Official Resources</h3>
+            <ul class="citations-list">
+              ${citationsHtml}
+            </ul>
+          </div>`
+              : ''
+          }
+        </section>`
+            : ''
+        }
 
         <section id="faq" class="content-section" aria-labelledby="faq-heading">
+          <span class="section-kicker">Common Questions</span>
           <h2 id="faq-heading">Frequently asked questions about ${escapeHtml(brand.brandName)}</h2>
           <div class="faq-list">
             ${faqsHtml}
@@ -455,11 +573,11 @@ ${JSON.stringify(jsonLdGraph, null, 2)}
         <div>
           <strong>${escapeHtml(brand.brandName)}</strong>
           <p>${escapeHtml(brand.summary)}</p>
+          ${brand.contactPhone ? `<p>Phone: <a href="tel:${escapeHtml(brand.contactPhone.replace(/[^+\d]/g, ''))}">${escapeHtml(brand.contactPhone)}</a></p>` : ''}
           ${brand.contactEmail ? `<p>Email: <a href="mailto:${escapeHtml(brand.contactEmail)}">${escapeHtml(brand.contactEmail)}</a></p>` : ''}
-          ${brand.contactPhone ? `<p>Phone: <a href="tel:${escapeHtml(brand.contactPhone)}">${escapeHtml(brand.contactPhone)}</a></p>` : ''}
         </div>
         <div>
-          <strong>Pages</strong>
+          <strong>Navigation</strong>
           <ul class="footer-links">
             ${navPages
               .map(
@@ -470,18 +588,19 @@ ${JSON.stringify(jsonLdGraph, null, 2)}
           </ul>
         </div>
         <div>
-          <strong>Machine-Readable &amp; Profiles</strong>
+          <strong>Connect</strong>
           <ul class="footer-links">
-            <li><a href="${escapeHtml(llmsHref)}">llms.txt (AI Index)</a></li>
-            <li><a href="${escapeHtml(sitemapHref)}">sitemap.xml</a></li>
-            <li><a href="${escapeHtml(robotsHref)}">robots.txt</a></li>
-            ${socialFooterLinks}
+            ${socialFooterLinks || `<li><a href="${escapeHtml(homeHref)}">${escapeHtml(domain)}</a></li>`}
           </ul>
         </div>
       </div>
       <div class="footer-bottom">
-        <span>© ${new Date().getFullYear()} ${escapeHtml(brand.brandName)} (${escapeHtml(domain)})</span>
-        <span>Updated <time datetime="${escapeHtml(dateOnly)}">${escapeHtml(dateOnly)}</time></span>
+        <span>© ${new Date().getFullYear()} ${escapeHtml(brand.brandName)} · Updated <time datetime="${escapeHtml(dateOnly)}">${escapeHtml(dateOnly)}</time></span>
+        <div class="footer-utility-links">
+          <a href="${escapeHtml(sitemapHref)}">Sitemap</a>
+          <a href="${escapeHtml(llmsHref)}">AI Index (llms.txt)</a>
+          <a href="${escapeHtml(robotsHref)}">Robots</a>
+        </div>
       </div>
     </div>
   </footer>

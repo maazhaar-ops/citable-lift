@@ -22,6 +22,8 @@ import { streamSsePost } from '../../lib/api';
 
 interface ConfigureUpgradeViewProps {
   project: UpgradeProject;
+  aiAvailable?: boolean;
+  onOpenSettings?: () => void;
   onUpgradeComplete: (updatedProject: UpgradeProject) => void;
 }
 
@@ -62,7 +64,12 @@ const DESIGN_PRESETS: {
   },
 ];
 
-export function ConfigureUpgradeView({ project, onUpgradeComplete }: ConfigureUpgradeViewProps) {
+export function ConfigureUpgradeView({
+  project,
+  aiAvailable = true,
+  onOpenSettings,
+  onUpgradeComplete,
+}: ConfigureUpgradeViewProps) {
   const [selectedPaths, setSelectedPaths] = useState<string[]>(
     project.selectedPagePaths.length > 0
       ? project.selectedPagePaths
@@ -138,6 +145,30 @@ export function ConfigureUpgradeView({ project, onUpgradeComplete }: ConfigureUp
 
   return (
     <div className="space-y-6">
+      {!aiAvailable && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50/80 px-5 py-3.5 text-xs text-amber-950">
+          <div className="flex items-start gap-2.5">
+            <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+            <div>
+              <p className="font-bold">Want AI-rewritten headlines, FAQs &amp; custom copy?</p>
+              <p className="mt-0.5 text-amber-900/80">
+                Add your Gemini API key in Settings (stored only in your browser) before rebuilding —
+                or continue now for a fast structured rebuild from your existing page content.
+              </p>
+            </div>
+          </div>
+          {onOpenSettings && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="shrink-0 rounded-xl bg-amber-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-950"
+            >
+              Add Gemini Key
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Baseline Audit Summary Banner */}
       <div className="studio-card p-6">
         <div className="flex flex-col gap-6 lg:flex-row lg:items-center lg:justify-between">

@@ -3,13 +3,12 @@ import type {
   BrandProfile,
   CrawledPageSummary,
   DiscoveredPage,
-  ExtractedImageRef,
   HostPlatform,
   SseProgressEvent,
 } from '../../shared/types.js';
 import { runAiRubricEvaluation } from './aiRubric.js';
 import { buildChecksAndQuickWins } from './auditScorer.js';
-import { extractBrandAndAssets } from './brandExtractor.js';
+import { extractBrandAndAssets, type VerifiedExtractedImage } from './brandExtractor.js';
 import { runWithConcurrency, safeFetchText } from './fetcher.js';
 import { detectHostPlatform } from './hostDetector.js';
 import { analyzeHtmlPage, extractInternalLinks } from './pageAnalyzer.js';
@@ -22,15 +21,20 @@ const PRIORITY_PATH_BOOSTS: { pattern: RegExp; weight: number }[] = [
   { pattern: /^\/(about|company|team|mission|story)/i, weight: 80 },
   { pattern: /^\/(faq|help|docs|documentation|guides?|how-it-works)/i, weight: 76 },
   { pattern: /^\/(blog|resources|learn|articles|case-studies|customers|compare|vs)/i, weight: 68 },
-  { pattern: /^\/(contact|demo|book|quote|security|integrations)/i, weight: 62 },
+  { pattern: /^\/(contact|demo|book|quote|security|integrations)/i, weight: 64 },
 ];
+
+export const LEGAL_PATH_RE = /\/(privacy|privacy-policy|terms|terms-of-service|terms-and-conditions|cookie|cookies|cookie-policy|gdpr|legal|disclaimer)/i;
 
 export function scoreCandidatePath(pathname: string): number {
   const p = pathname || '/';
-  if (/\/(login|signin|sign-in|signup|sign-up|cart|checkout|account|wp-admin|tag|author|privacy|terms|cookie|page\/\d+)/i.test(p)) {
-    return 8;
+  if (LEGAL_PATH_RE.test(p)) {
+    return 2;
   }
-  let score = 42;
+  if (/\/(login|signin|sign-in|signup|sign-up|cart|checkout|account|wp-admin|tag|author|page\/\d+)/i.test(p)) {
+    return 5;
+  }
+  let score = 46;
   for (const rule of PRIORITY_PATH_BOOSTS) {
     if (rule.pattern.test(p)) {
       score = Math.max(score, rule.weight);
@@ -70,7 +74,7 @@ export interface IngestedWebsiteResult {
   domain: string;
   detectedPlatform: HostPlatform;
   brandProfile: BrandProfile;
-  images: ExtractedImageRef[];
+  images: VerifiedExtractedImage[];
   discoveredPages: DiscoveredPage[];
   recommendedPagePaths: string[];
   snapshots: { path: string; url: string; title: string; html: string }[];
@@ -176,7 +180,7 @@ export async function crawlWebsiteForUpgrade(params: {
     }
   }
 
-  emit('analyze', 76, 'Extracting brand palette, fonts, logos, social profiles, and AI rubric...');
+  emit('analyze', 76, 'Extracting brand palette, fonts, logos, photos, and AI rubric...');
 
   const [aiRubricSummary, detectedPlatform] = await Promise.all([
     runAiRubricEvaluation({
@@ -231,8 +235,13 @@ export async function crawlWebsiteForUpgrade(params: {
   }
 
   discoveredPages.sort((a, b) => (a.path === '/' ? -1 : b.path === '/' ? 1 : b.priority - a.priority));
-  discoveredPages.forEach((p, idx) => {
-    p.recommended = idx < 5;
+  let recCount = 0;
+  discoveredPages.forEach((p) => {
+    // Never auto-recommend legal/privacy boilerplate pages into primary rebuild
+    if (p.path === '/' || (!LEGAL_PATH_RE.test(p.path) && recCount < 5)) {
+      p.recommended = true;
+      recCount += 1;
+    }
   });
 
   const recommendedPagePaths = discoveredPages.filter((p) => p.recommended).map((p) => p.path);

@@ -11,6 +11,7 @@ import type {
 import { generateDeployReadme } from '../../shared/deployGuides.js';
 import { extractJsonFromText, GEMINI_MODEL, getGeminiClient } from '../lib/gemini.js';
 import { auditInMemoryStaticSite } from './auditScorer.js';
+import { cleanTextWithSpaces } from './brandExtractor.js';
 import { pathToOutputFilePath } from './crawler.js';
 import { generateSiteStylesheet } from './designSystem.js';
 import { runWithConcurrency } from './fetcher.js';
@@ -44,6 +45,17 @@ export interface FullUpgradeOutput {
   placeholderCount: number;
 }
 
+interface ExtractedSection {
+  heading: string;
+  paragraphs: string[];
+  bullets: string[];
+}
+
+interface ExtractedFaq {
+  question: string;
+  answer: string;
+}
+
 function extractReadablePageContext(html: string): {
   title: string;
   metaDescription: string;
@@ -51,45 +63,139 @@ function extractReadablePageContext(html: string): {
   headings: string[];
   paragraphs: string[];
   lists: string[];
+  sections: ExtractedSection[];
+  faqs: ExtractedFaq[];
   plainExcerpt: string;
 } {
   const $ = cheerio.load(html);
-  const title = $('title').first().text().replace(/\s+/g, ' ').trim();
+  const title = cleanTextWithSpaces($('title').first().html() || $('title').first().text());
   const metaDescription = ($('meta[name="description"]').attr('content') || '').replace(/\s+/g, ' ').trim();
-  const h1 = $('h1').first().text().replace(/\s+/g, ' ').trim();
+  const h1 = cleanTextWithSpaces($('h1').first().html() || $('h1').first().text());
 
   const headings: string[] = [];
   $('h1, h2, h3').each((_, el) => {
-    const t = $(el).text().replace(/\s+/g, ' ').trim();
-    if (t && headings.length < 14) headings.push(t.slice(0, 140));
+    const t = cleanTextWithSpaces($(el).html() || $(el).text());
+    if (t && headings.length < 16) headings.push(t.slice(0, 140));
   });
 
-  $('script, style, noscript, svg, iframe').remove();
+  // Extract existing FAQs from <details> or Q&A heading patterns before removing chrome
+  const faqs: ExtractedFaq[] = [];
+  $('details').each((_, el) => {
+    if (faqs.length >= 6) return;
+    const q = cleanTextWithSpaces($(el).find('summary').first().html() || '');
+    const clone = $(el).clone();
+    clone.find('summary').remove();
+    const a = cleanTextWithSpaces(clone.html() || '');
+    if (q.length >= 10 && a.length >= 20) {
+      faqs.push({ question: q, answer: a.slice(0, 320) });
+    }
+  });
+
+  $('script, style, noscript, svg, iframe, nav, footer').remove();
+
+  // Extract structured sections by H2/H3 blocks
+  const sections: ExtractedSection[] = [];
+  $('h2, h3').each((_, el) => {
+    if (sections.length >= 6) return;
+    const heading = cleanTextWithSpaces($(el).html() || $(el).text());
+    if (!heading || heading.length < 5 || heading.length > 110) return;
+
+    const sectionParagraphs: string[] = [];
+    const sectionBullets: string[] = [];
+    let sibling = $(el).next();
+    let steps = 0;
+    while (sibling.length && steps < 8) {
+      const tag = sibling.prop('tagName')?.toLowerCase() || '';
+      if (tag === 'h1' || tag === 'h2') break;
+      if (tag === 'p') {
+        const t = cleanTextWithSpaces(sibling.html() || '');
+        if (t.length >= 25) sectionParagraphs.push(t.slice(0, 320));
+      } else if (tag === 'ul' || tag === 'ol') {
+        sibling.find('li').each((__, li) => {
+          const t = cleanTextWithSpaces($(li).html() || '');
+          if (t.length >= 8 && t.length <= 160 && sectionBullets.length < 5) {
+            sectionBullets.push(t);
+          }
+        });
+      }
+      sibling = sibling.next();
+      steps += 1;
+    }
+
+    if (heading.endsWith('?') && sectionParagraphs[0] && faqs.length < 6) {
+      faqs.push({ question: heading, answer: sectionParagraphs[0] });
+    } else if (sectionParagraphs.length > 0 || sectionBullets.length > 0) {
+      sections.push({ heading, paragraphs: sectionParagraphs, bullets: sectionBullets });
+    }
+  });
+
   const paragraphs: string[] = [];
   $('p').each((_, el) => {
-    const t = $(el).text().replace(/\s+/g, ' ').trim();
-    if (t.length >= 25 && paragraphs.length < 14) paragraphs.push(t.slice(0, 420));
+    const t = cleanTextWithSpaces($(el).html() || '');
+    if (t.length >= 28 && !paragraphs.includes(t) && paragraphs.length < 16) {
+      paragraphs.push(t.slice(0, 420));
+    }
   });
 
   const lists: string[] = [];
   $('li').each((_, el) => {
-    const t = $(el).text().replace(/\s+/g, ' ').trim();
-    if (t.length >= 10 && t.length <= 180 && lists.length < 16) lists.push(t);
+    const t = cleanTextWithSpaces($(el).html() || '');
+    if (t.length >= 10 && t.length <= 150 && !lists.includes(t) && lists.length < 18) {
+      lists.push(t);
+    }
   });
 
-  const plainExcerpt = $('body').text().replace(/\s+/g, ' ').trim().slice(0, 4500);
-  return { title, metaDescription, h1, headings, paragraphs, lists, plainExcerpt };
+  const plainExcerpt = cleanTextWithSpaces($('body').html() || '').slice(0, 4500);
+  return { title, metaDescription, h1, headings, paragraphs, lists, sections, faqs, plainExcerpt };
 }
 
-function deriveNavLabel(path: string, title: string): string {
+function truncateWords(text: string, maxChars: number): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxChars) return clean;
+  const cut = clean.slice(0, maxChars).replace(/\s+\S*$/, '').trim();
+  return cut.length >= Math.floor(maxChars * 0.5) ? `${cut.replace(/[.,;:\-–—]+$/, '')}.` : clean.slice(0, maxChars).trim();
+}
+
+const TRAILING_STOP_WORDS = new Set(['of', 'the', 'a', 'an', 'to', 'for', 'in', 'on', 'at', 'with', 'your', 'our', 'my', 'and', 'or']);
+
+/** Build crisp, word-boundary-safe navigation labels — never chopping mid-word or ending on a preposition */
+export function deriveCleanNavLabel(path: string, title: string, brandName = ''): string {
   if (path === '/') return 'Home';
-  const seg = path.split('/').filter(Boolean)[0] || '';
-  if (seg && seg.length <= 20) {
-    return seg
-      .replace(/[-_]+/g, ' ')
-      .replace(/\b\w/g, (c) => c.toUpperCase());
+
+  const rawSeg = path.split('/').filter(Boolean).pop() || '';
+  if (/locked[-_ ]?out/i.test(rawSeg)) return 'Car Lockout';
+  if (/broken.*key.*extract/i.test(rawSeg)) return 'Broken Keys';
+  if (/lost.*car.*key/i.test(rawSeg)) return 'Lost Car Keys';
+  if (/key.*program/i.test(rawSeg)) return 'Key Programming';
+  if (/key.*replace/i.test(rawSeg)) return 'Key Replacement';
+
+  const cleanedFromSlug = rawSeg
+    .replace(/\.html?$/i, '')
+    .replace(/[-_]+/g, ' ')
+    .replace(/\b(london|uk|near me|service|services|page|guide|your)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  let candidate = cleanedFromSlug
+    ? cleanedFromSlug.replace(/\b\w/g, (c) => c.toUpperCase())
+    : title.split(/[|\-–—:]/)[0]?.trim() || 'Services';
+
+  if (brandName) {
+    const brandEsc = brandName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    candidate = candidate.replace(new RegExp(`^${brandEsc}\\s*[-:|]?\\s*`, 'i'), '').trim() || candidate;
   }
-  return title.split(/[|\-–—:]/)[0]?.trim().slice(0, 22) || 'Page';
+
+  const words = candidate.split(/\s+/).filter(Boolean);
+  const picked: string[] = [];
+  for (const w of words.slice(0, 3)) {
+    const next = [...picked, w].join(' ');
+    if (next.length > 22 && picked.length > 0) break;
+    picked.push(w);
+  }
+  while (picked.length > 1 && TRAILING_STOP_WORDS.has(picked[picked.length - 1].toLowerCase())) {
+    picked.pop();
+  }
+  return picked.join(' ') || words[0]?.slice(0, 20) || 'Services';
 }
 
 function pickPrimarySchemaType(brand: BrandProfile, path: string): UpgradedPageBlueprint['schemaPrimaryType'] {
@@ -102,7 +208,28 @@ function pickPrimarySchemaType(brand: BrandProfile, path: string): UpgradedPageB
   return 'Article';
 }
 
-function buildFallbackBlueprint(params: {
+function toQuestionHeading(raw: string, fallback: string): string {
+  const clean = raw.replace(/\s+/g, ' ').trim();
+  if (!clean) return fallback;
+  if (clean.endsWith('?') || /^(what|why|how|who|when|which|can|does|do|is|are|should|where)\b/i.test(clean)) {
+    return clean.endsWith('?') ? clean : `${clean}?`;
+  }
+  return `How does ${clean.charAt(0).toLowerCase()}${clean.slice(1)} work?`;
+}
+
+function parseRealMetricCard(proofText: string): { value: string; label: string; context: string } | null {
+  const match = proofText.match(/\b(24\/7|\d+(?:\.\d+)?%|[£$€]\d[\d,.]*|\d{1,3}(?:,\d{3})+\+?|\d+\+?\s*(?:mins?|minutes?|hours?|years?|stars?))\b/i);
+  if (!match) return null;
+  const val = match[1].trim();
+  const rest = proofText.replace(match[0], '').replace(/^[\s\-:–—]+|[\s\-:–—]+$/g, '').trim();
+  return {
+    value: val,
+    label: rest.split(/[.!?]/)[0]?.slice(0, 38) || 'Verified Standard',
+    context: proofText.slice(0, 96),
+  };
+}
+
+function buildRichStructuredBlueprint(params: {
   path: string;
   filePath: string;
   brand: BrandProfile;
@@ -111,124 +238,237 @@ function buildFallbackBlueprint(params: {
 }): UpgradedPageBlueprint {
   const { path, filePath, brand, rawHtml, navPages } = params;
   const ctx = extractReadablePageContext(rawHtml);
-  const navLabel = deriveNavLabel(path, ctx.title);
-  const topicLabel = path === '/' ? brand.brandName : `${brand.brandName} ${navLabel}`;
+  const navLabel = deriveCleanNavLabel(path, ctx.title, brand.brandName);
+  const topicLabel = path === '/' ? brand.brandName : navLabel;
 
-  const firstProof = brand.proofPoints[0] || '[Insert your key result metric, e.g. 98% satisfaction]';
-  const secondProof = brand.proofPoints[1] || '[Insert your customer count or speed benchmark]';
-  const quoteItem = brand.testimonials[0] || {
-    quote: `[Insert verified customer quote highlighting how ${brand.brandName} solved their problem]`,
-    author: '[Insert Customer Name]',
-    role: '[Insert Role or City]',
-  };
+  const isLocal = brand.businessType === 'local_service';
+  const phoneHref = brand.contactPhone ? `tel:${brand.contactPhone.replace(/[^+\d]/g, '')}` : '';
+  const nextPagePath = navPages.find((n) => n.path !== path)?.path || '#faq';
 
-  const secondaryPath = navPages.find((n) => n.path !== path)?.path || '#faq';
+  // Customer-first CTAs — NEVER robotic SEO jargon like "See Direct Summary"
+  const primaryCtaLabel = brand.contactPhone
+    ? `Call ${brand.contactPhone}`
+    : brand.contactEmail
+      ? 'Request a Free Quote'
+      : isLocal
+        ? 'Get Fast Help Now'
+        : `Explore ${topicLabel}`;
+  const primaryCtaHref = phoneHref || (brand.contactEmail ? `mailto:${brand.contactEmail}` : '#overview');
+
+  const secondaryCtaLabel =
+    navPages.length > 1
+      ? `View ${navPages.find((n) => n.path !== path)?.label || 'Services'}`
+      : 'Common Questions';
+  const secondaryCtaHref = nextPagePath;
+
+  // Build real content-grounded sections from the actual scraped site!
+  const realSections: UpgradedPageBlueprint['sections'] = [];
+  for (const s of ctx.sections.slice(0, 3)) {
+    const qHead = toQuestionHeading(s.heading, `How does ${topicLabel} help you?`);
+    const intro = s.paragraphs[0] || ctx.paragraphs[realSections.length + 1] || brand.summary;
+    const bullets =
+      s.bullets.length >= 2
+        ? s.bullets.slice(0, 4)
+        : ctx.lists.slice(realSections.length * 3, realSections.length * 3 + 3);
+
+    realSections.push({
+      questionHeading: qHead,
+      introParagraph: intro,
+      bullets:
+        bullets.length >= 2
+          ? bullets
+          : [
+              `Dedicated ${topicLabel} service tailored to your needs.`,
+              'Clear upfront communication before any work starts.',
+              `Direct support from the ${brand.brandName} team.`,
+            ],
+      calloutStat: brand.proofPoints[realSections.length] || undefined,
+    });
+  }
+
+  while (realSections.length < 2) {
+    const idx = realSections.length;
+    realSections.push(
+      idx === 0
+        ? {
+            questionHeading: `How does ${brand.brandName} handle ${topicLabel.toLowerCase()}?`,
+            introParagraph:
+              ctx.paragraphs[1] ||
+              `${brand.brandName} delivers reliable ${brand.industry.toLowerCase()} with clear pricing, experienced specialists, and fast turnaround.`,
+            bullets:
+              ctx.lists.slice(0, 3).length >= 2
+                ? ctx.lists.slice(0, 3)
+                : [
+                    'Fast initial assessment with clear next steps.',
+                    'Transparent pricing with no unexpected add-ons.',
+                    'Direct communication from start to completion.',
+                  ],
+            calloutStat: brand.proofPoints[0] || undefined,
+          }
+        : {
+            questionHeading: `Why do customers trust ${brand.brandName}?`,
+            introParagraph:
+              ctx.paragraphs[2] ||
+              `Choosing an experienced specialist saves time, avoids costly mistakes, and gives you peace of mind.`,
+            bullets:
+              ctx.lists.slice(3, 6).length >= 2
+                ? ctx.lists.slice(3, 6)
+                : [
+                    `Experienced ${brand.industry.toLowerCase()} specialists focused on reliable outcomes.`,
+                    'Prompt response times and respectful customer care.',
+                    brand.contactPhone
+                      ? `Speak directly with our team on ${brand.contactPhone}.`
+                      : `Clear answers to every question before you commit.`,
+                  ],
+            calloutStat: brand.proofPoints[1] || undefined,
+          }
+    );
+  }
+
+  // Extract real metrics if present on the site — never render ugly [Insert metric] billboards!
+  const realMetrics = brand.proofPoints
+    .map(parseRealMetricCard)
+    .filter((m): m is { value: string; label: string; context: string } => Boolean(m))
+    .slice(0, 3);
+
+  const proofMetrics =
+    realMetrics.length >= 2
+      ? realMetrics
+      : [
+          ...(realMetrics[0] ? [realMetrics[0]] : []),
+          {
+            value: isLocal ? 'Direct Local' : 'Clear Scope',
+            label: isLocal ? 'Dedicated Mobile Specialist' : 'Transparent Process',
+            context: truncateWords(brand.summary, 88),
+          },
+          {
+            value: brand.contactPhone ? 'Fast Response' : 'Upfront Info',
+            label: brand.contactPhone ? `Call ${brand.contactPhone}` : 'No Guesswork',
+            context: `Speak directly with ${brand.brandName} for honest guidance.`,
+          },
+          {
+            value: 'Verified Care',
+            label: 'Customer-First Service',
+            context: 'Straightforward options tailored to your exact situation.',
+          },
+        ].slice(0, 3);
+
+  const realQuote = brand.testimonials[0];
+
+  const serviceRows: string[][] =
+    navPages.length >= 3
+      ? navPages
+          .filter((n) => n.path !== '/')
+          .slice(0, 4)
+          .map((n) => [
+            n.label,
+            `Dedicated ${n.label.toLowerCase()} by ${brand.brandName}`,
+            brand.contactPhone ? `Call ${brand.contactPhone}` : 'Request quote',
+          ])
+      : [
+          ['Response & Scheduling', `Prompt direct help from ${brand.brandName}`, 'Confirm availability upfront'],
+          ['Pricing Clarity', 'Clear upfront quote before starting', 'Avoid hidden callout charges'],
+          ['Specialist Expertise', `Focused on ${brand.industry}`, 'Experienced hands-on team'],
+          ['Customer Support', brand.contactPhone || brand.contactEmail || 'Direct team contact', 'Speak to a real specialist'],
+        ];
+
+  const mergedFaqs: ExtractedFaq[] = [
+    ...ctx.faqs.slice(0, 4),
+    ...(ctx.faqs.length < 3
+      ? [
+          {
+            question: `What services does ${brand.brandName} provide?`,
+            answer: `${brand.brandName} provides ${brand.summary}`,
+          },
+          {
+            question:
+              path === '/'
+                ? `How quickly can ${brand.brandName} respond?`
+                : `How quickly can I get help with ${navLabel.toLowerCase()}?`,
+            answer: brand.contactPhone
+              ? `Call us directly on ${brand.contactPhone} for immediate availability and a clear upfront quote.`
+              : `Contact ${brand.brandName} directly to confirm availability and receive a clear timeline for your request.`,
+          },
+          {
+            question: `How do I request a quote from ${brand.brandName}?`,
+            answer: brand.contactPhone
+              ? `Call ${brand.contactPhone}${brand.contactEmail ? ` or email ${brand.contactEmail}` : ''} with your details for an upfront estimate.`
+              : brand.contactEmail
+                ? `Email ${brand.contactEmail} with your requirements and we will reply promptly.`
+                : `Reach out through our contact options with your details for a clear, no-obligation quote.`,
+          },
+        ]
+      : []),
+  ].slice(0, 5);
+
+  const takeaways =
+    ctx.lists.slice(0, 3).length >= 2
+      ? ctx.lists.slice(0, 3)
+      : [
+          truncateWords(ctx.paragraphs[0]?.split(/[.!?]/)[0]?.trim() || brand.summary, 95),
+          brand.contactPhone
+            ? `Direct phone assistance on ${brand.contactPhone}`
+            : `Dedicated ${brand.industry.toLowerCase()} expertise`,
+          'Clear upfront communication with zero surprise fees',
+        ];
+
+  const answerFirstSource =
+    ctx.paragraphs[0] && ctx.paragraphs[0].length >= 60
+      ? `${ctx.paragraphs[0]} ${ctx.paragraphs[1] || ''}`
+      : `${brand.brandName} provides dependable ${brand.industry.toLowerCase()} tailored to your needs. ${brand.summary}`;
 
   return {
     path,
     filePath,
     navLabel,
-    title: clampSeoTitle(ctx.title || `${topicLabel} — ${brand.industry}`, brand.brandName),
-    metaDescription: clampMetaDescription(
-      ctx.metaDescription || brand.summary,
-      brand.brandName,
-      `${brand.brandName} delivers clear, reliable ${brand.industry} solutions.`
-    ),
-    h1: ctx.h1 || `${topicLabel}: Clear Solutions Built for Real Results`,
-    heroEyebrow: brand.industry,
-    heroSubtitle: ctx.paragraphs[0]?.slice(0, 180) || brand.summary,
-    primaryCtaLabel: 'See Direct Summary',
-    primaryCtaHref: '#answer-summary',
-    secondaryCtaLabel: navPages.length > 1 ? 'Explore More Pages' : 'Read FAQs',
-    secondaryCtaHref: secondaryPath,
-    answerFirstHeading: `What does ${topicLabel} offer?`,
-    answerFirstParagraph: clampAnswerFirstParagraph(
-      `${brand.brandName} provides ${brand.industry} solutions designed to help customers get faster, clearer outcomes without complexity. ${brand.summary}`,
-      brand.brandName,
-      ctx.paragraphs[0] || brand.summary
-    ),
-    keyTakeaways: [
-      ctx.lists[0] || `Clear overview of how ${brand.brandName} helps ${brand.industry} customers.`,
-      ctx.lists[1] || 'Transparent next steps, structured comparison details, and direct answers.',
-      ctx.lists[2] || 'Accessible, fast-loading experience designed for both people and AI search.',
-    ],
-    sections: [
-      {
-        questionHeading: `How does ${topicLabel} work step by step?`,
-        introParagraph:
-          ctx.paragraphs[1] ||
-          `${brand.brandName} keeps the workflow straightforward so you know what to expect from day one.`,
-        bullets: [
-          ctx.lists[3] || 'Review core capabilities and confirm fit for your goals.',
-          ctx.lists[4] || 'Start with clear scope, transparent milestones, and direct communication.',
-          ctx.lists[5] || 'Track measurable progress with ongoing guidance and support.',
-        ],
-        calloutStat: firstProof,
-      },
-      {
-        questionHeading: `Why do buyers choose ${brand.brandName} for ${brand.industry}?`,
-        introParagraph:
-          ctx.paragraphs[2] ||
-          `Customers look for clarity, reliability, and verifiable proof before making a decision.`,
-        bullets: [
-          'Plain-English explanations backed by structured details instead of vague promises.',
-          'Responsive experience across desktop and mobile devices with fast page speed.',
-          `Direct access to ${brand.brandName} guidance and answers to common buyer questions.`,
-        ],
-        calloutStat: secondProof,
-      },
-    ],
+    title: clampSeoTitle(ctx.title || `${topicLabel} — ${brand.brandName}`, brand.brandName),
+    metaDescription: clampMetaDescription(ctx.metaDescription || brand.summary, brand.brandName, brand.summary),
+    h1: ctx.h1 || `${topicLabel} by ${brand.brandName}`,
+    heroEyebrow: brand.industry.length <= 36 ? brand.industry : 'Trusted Local Specialists',
+    heroSubtitle: truncateWords(ctx.paragraphs[0] || brand.summary, 165),
+    primaryCtaLabel,
+    primaryCtaHref,
+    secondaryCtaLabel,
+    secondaryCtaHref,
+    answerFirstHeading:
+      path === '/'
+        ? `How does ${brand.brandName} help you?`
+        : `What is included in ${navLabel}?`,
+    answerFirstParagraph: clampAnswerFirstParagraph(answerFirstSource, brand.brandName, brand.summary),
+    keyTakeaways: takeaways,
+    sections: realSections,
     comparisonTable: {
-      heading: `How does ${brand.brandName} compare at a glance?`,
-      caption: `Side-by-side summary of ${brand.brandName} capabilities and buyer expectations.`,
-      columns: ['Evaluation Area', brand.brandName, 'What to Check'],
-      rows: [
-        ['Core Focus', brand.industry, 'Direct alignment with your use case'],
-        ['Transparency', 'Clear scope & upfront answers', 'Verify timelines and deliverables'],
-        ['Support & Trust', brand.contactEmail || '[Insert support response SLA]', 'Confirm direct human contact'],
-        ['Key Proof', firstProof, 'Ask for verifiable customer results'],
-      ],
+      heading:
+        navPages.length >= 3
+          ? 'Which service fits your situation?'
+          : `What can you expect from ${brand.brandName}?`,
+      caption: `Overview of core services and support standards from ${brand.brandName}.`,
+      columns: navPages.length >= 3 ? ['Service', 'How We Help', 'Next Step'] : ['Area', brand.brandName, 'What to Check'],
+      rows: serviceRows,
     },
-    proofMetrics: [
-      { value: '100%', label: 'Mobile & AI-Search Ready', context: 'Clean semantic HTML, schema, and fast loading' },
-      { value: '[Insert metric]', label: 'Customer Outcome', context: firstProof },
-      { value: '[Insert metric]', label: 'Track Record', context: secondProof },
-    ],
-    quote: {
-      text: quoteItem.quote,
-      author: quoteItem.author,
-      role: quoteItem.role,
-    },
+    proofMetrics,
+    quote: realQuote
+      ? {
+          text: realQuote.quote,
+          author: realQuote.author,
+          role: realQuote.role,
+        }
+      : { text: '', author: '', role: '' },
     citations: [
       {
-        label: 'Schema.org Structured Data Vocabulary',
-        url: 'https://schema.org/',
-        note: 'Open standard used for machine-readable entity and FAQ markup.',
+        label: 'Citizens Advice — Consumer Rights for Services',
+        url: 'https://www.citizensadvice.org.uk/consumer/',
+        note: 'Independent guidance on transparent service quotes and consumer protections.',
       },
       {
-        label: 'Google Search Central SEO Starter Guide',
-        url: 'https://developers.google.com/search/docs/fundamentals/seo-starter-guide',
-        note: 'Official search indexing, canonical, and structured content guidance.',
+        label: 'Schema.org Structured Business Information',
+        url: 'https://schema.org/LocalBusiness',
+        note: 'Open standard for verified business contact, service, and FAQ data.',
       },
     ],
-    faqs: [
-      {
-        question: `What does ${brand.brandName} specialize in?`,
-        answer: `${brand.brandName} specializes in ${brand.industry}. ${brand.summary}`,
-      },
-      {
-        question: `Who is ${topicLabel} best suited for?`,
-        answer: `It is designed for customers and teams looking for dependable ${brand.industry} outcomes backed by clear communication.`,
-      },
-      {
-        question: `How can I get started with ${brand.brandName}?`,
-        answer: brand.contactEmail
-          ? `Reach out directly at ${brand.contactEmail}${brand.contactPhone ? ` or call ${brand.contactPhone}` : ''} to discuss your needs.`
-          : `Use the contact details on this site or explore the navigation links to take the next step with ${brand.brandName}.`,
-      },
-    ],
+    faqs: mergedFaqs,
     schemaPrimaryType: pickPrimarySchemaType(brand, path),
-    heroImageAlt: `${brand.brandName} — ${navLabel} overview`,
+    heroImageAlt: `${brand.brandName} — ${navLabel} service overview`,
   };
 }
 
@@ -240,18 +480,19 @@ async function generatePageBlueprintWithAi(params: {
   navPages: { label: string; path: string }[];
   geminiApiKey?: string;
 }): Promise<UpgradedPageBlueprint> {
-  const fallback = buildFallbackBlueprint(params);
+  const fallback = buildRichStructuredBlueprint(params);
   const client = getGeminiClient(params.geminiApiKey);
   if (!client) return fallback;
 
   const ctx = extractReadablePageContext(params.rawHtml);
 
-  const prompt = `You are a senior web strategist and SEO + AEO + GEO architect rebuilding a website page into a modern, ultra-clear, citation-ready page.
-STRICT TRUTHFULNESS RULES:
-- Base EVERY product, service, pricing, and brand claim strictly on the Original Page Content and Brand Facts provided below.
-- NEVER fabricate fake customer counts, fake revenue, fake awards, fake testimonials, or fake prices.
-- Whenever concrete proof metrics or customer quotes are missing from the source, use an honest, clearly formatted placeholder like "[Insert your metric, e.g. 98% on-time delivery]" or "[Insert customer quote]" so the site owner can fill in real numbers.
-- Write at a clear Grade 7-10 reading level (short sentences, active voice, zero fluff).
+  const prompt = `You are a world-class web designer, conversion copywriter, and SEO + AEO + GEO architect rebuilding a customer-facing website page.
+CRITICAL QUALITY & TRUTHFULNESS RULES:
+- Write 100% natural, persuasive, customer-facing website copy for REAL buyers — NEVER include SEO/meta jargon like "See Direct Summary", "Explore More Pages", "Mobile & AI-Search Ready", or "Clean semantic HTML".
+- Base EVERY service, claim, location, and feature strictly on the Original Page Content and Brand Facts below.
+- NEVER invent fake customer counts, fake awards, fake testimonials, or fake prices.
+- NEVER put raw bracket placeholders like "[Insert metric]" in headline proof cards or customer quotes — if real testimonials aren't provided, return empty strings for quote fields; for proofMetrics, highlight genuine numbers from the source OR real qualitative service strengths (e.g. "24/7" / "Fast Mobile" / "Upfront Quote").
+- Write at a crisp Grade 7-10 reading level with short, clear sentences.
 
 Brand Facts:
 - Brand Name: ${params.brand.brandName}
@@ -270,31 +511,33 @@ Original Page Content:
 - Meta Description: ${ctx.metaDescription}
 - H1: ${ctx.h1}
 - Headings: ${JSON.stringify(ctx.headings)}
+- Structured Sections: ${JSON.stringify(ctx.sections.slice(0, 4))}
+- Existing FAQs: ${JSON.stringify(ctx.faqs.slice(0, 4))}
 - Key Paragraphs: ${JSON.stringify(ctx.paragraphs.slice(0, 8))}
 - Bullet Items: ${JSON.stringify(ctx.lists.slice(0, 12))}
 - Text Excerpt: ${ctx.plainExcerpt.slice(0, 2600)}
 
 Return ONLY valid JSON matching this exact schema:
 {
-  "navLabel": string (short 1-2 word nav label),
+  "navLabel": string (clean 1-3 word nav label, max 22 chars, never cut mid-word),
   "title": string (STRICTLY 45-60 characters, compelling SEO title),
   "metaDescription": string (STRICTLY 130-155 characters, crisp meta description),
-  "h1": string (single clear H1 headline, 5-12 words),
-  "heroEyebrow": string (2-4 word category badge),
-  "heroSubtitle": string (1-2 clear sentences expanding the H1),
-  "primaryCtaLabel": string (2-4 word CTA),
-  "primaryCtaHref": string (one of the Site Navigation Pages paths or "#answer-summary" or "#faq"),
-  "secondaryCtaLabel": string (2-4 word secondary CTA),
+  "h1": string (single clear H1 headline, 5-11 words, clean spacing),
+  "heroEyebrow": string (2-4 word authentic industry/location badge),
+  "heroSubtitle": string (1-2 clear customer-focused sentences),
+  "primaryCtaLabel": string (actionable buyer CTA like "Call 07..." or "Get a Free Quote"),
+  "primaryCtaHref": string (tel:/mailto: or one of the Site Navigation Pages paths or "#overview"),
+  "secondaryCtaLabel": string (helpful secondary buyer CTA),
   "secondaryCtaHref": string (one of the Site Navigation Pages paths or "#comparison" or "#faq"),
-  "answerFirstHeading": string (a direct buyer question starting with What/How/Why),
+  "answerFirstHeading": string (natural buyer question starting with What/How/Why),
   "answerFirstParagraph": string (STRICTLY 42-60 words direct, plain-English answer — NEVER start with "Welcome to"),
-  "keyTakeaways": [string, string, string] (3 crisp, specific bullet takeaways),
+  "keyTakeaways": [string, string, string] (3 crisp, specific customer benefits),
   "sections": [
     {
       "questionHeading": string (MUST be phrased as a real buyer question ending in ?),
-      "introParagraph": string (2-3 clear plain-English sentences),
-      "bullets": [string, string, string] (3 concrete scannable items),
-      "calloutStat": string (real fact/number from source OR honest "[Insert your metric]" placeholder)
+      "introParagraph": string (2-3 clear plain-English sentences grounded in the original page),
+      "bullets": [string, string, string] (3 concrete customer-facing details),
+      "calloutStat": string (optional real fact/number from source, or empty string "")
     },
     {
       "questionHeading": string (MUST be phrased as a real buyer question ending in ?),
@@ -304,23 +547,23 @@ Return ONLY valid JSON matching this exact schema:
     }
   ],
   "comparisonTable": {
-    "heading": string (question or comparison heading),
+    "heading": string (natural question heading),
     "caption": string (1 short sentence describing the table),
     "columns": [string, string, string] (3 column headers),
     "rows": [[string, string, string], [string, string, string], [string, string, string], [string, string, string]] (4 concise rows grounded in source)
   },
   "proofMetrics": [
-    { "value": string, "label": string, "context": string },
+    { "value": string (real number from source OR crisp 1-2 word highlight — NEVER "[Insert metric]"), "label": string, "context": string },
     { "value": string, "label": string, "context": string },
     { "value": string, "label": string, "context": string }
   ],
   "quote": {
-    "text": string (real quote from source/Brand Facts OR "[Insert verified customer quote]" placeholder),
+    "text": string (real testimonial from source/Brand Facts, OR empty string "" if none exists),
     "author": string,
     "role": string
   },
   "citations": [
-    { "label": string, "url": string (real authoritative https URL relevant to the industry, e.g. official docs/standards), "note": string },
+    { "label": string, "url": string (real authoritative https URL relevant to the industry), "note": string },
     { "label": string, "url": string, "note": string }
   ],
   "faqs": [
@@ -353,13 +596,13 @@ Return ONLY valid JSON matching this exact schema:
             questionHeading:
               s?.questionHeading && /\?$|^(what|why|how|who|when|which|can|does|is|are)\b/i.test(s.questionHeading)
                 ? s.questionHeading
-                : `${s?.questionHeading || fallback.sections[idx % fallback.sections.length].questionHeading}?`,
+                : toQuestionHeading(s?.questionHeading || '', fallback.sections[idx % fallback.sections.length].questionHeading),
             introParagraph: s?.introParagraph || fallback.sections[idx % fallback.sections.length].introParagraph,
             bullets:
               Array.isArray(s?.bullets) && s.bullets.length >= 2
                 ? s.bullets.slice(0, 5).map(String)
                 : fallback.sections[idx % fallback.sections.length].bullets,
-            calloutStat: s?.calloutStat || fallback.sections[idx % fallback.sections.length].calloutStat,
+            calloutStat: s?.calloutStat || '',
           }))
         : fallback.sections;
 
@@ -386,7 +629,7 @@ Return ONLY valid JSON matching this exact schema:
     return {
       path: params.path,
       filePath: params.filePath,
-      navLabel: (parsed.navLabel || fallback.navLabel).slice(0, 24),
+      navLabel: deriveCleanNavLabel(params.path, parsed.navLabel || fallback.navLabel, params.brand.brandName),
       title: clampSeoTitle(parsed.title || fallback.title, params.brand.brandName),
       metaDescription: clampMetaDescription(
         parsed.metaDescription || fallback.metaDescription,
@@ -430,15 +673,15 @@ Return ONLY valid JSON matching this exact schema:
       proofMetrics:
         Array.isArray(parsed.proofMetrics) && parsed.proofMetrics.length >= 2
           ? parsed.proofMetrics.slice(0, 4).map((m) => ({
-              value: String(m?.value || '[Insert metric]'),
-              label: String(m?.label || 'Key Metric'),
+              value: String(m?.value || ''),
+              label: String(m?.label || 'Service Standard'),
               context: String(m?.context || ''),
             }))
           : fallback.proofMetrics,
       quote: parsed.quote?.text
         ? {
             text: String(parsed.quote.text),
-            author: String(parsed.quote.author || '[Insert Customer Name]'),
+            author: String(parsed.quote.author || 'Verified Customer'),
             role: String(parsed.quote.role || ''),
           }
         : fallback.quote,
@@ -461,7 +704,6 @@ function repairHtmlDeterministically(params: {
   const $ = cheerio.load(html);
   const notes: string[] = [];
 
-  // 1. Enforce title length 25-65
   const titleEl = $('title').first();
   const curTitle = titleEl.text().replace(/\s+/g, ' ').trim();
   if (curTitle.length < 25 || curTitle.length > 65) {
@@ -473,7 +715,6 @@ function repairHtmlDeterministically(params: {
     notes.push(`Normalized <title> length to ${fixed.length} characters.`);
   }
 
-  // 2. Enforce meta description length 100-165
   const metaDesc = $('meta[name="description"]').first();
   const curDesc = (metaDesc.attr('content') || '').replace(/\s+/g, ' ').trim();
   if (curDesc.length < 100 || curDesc.length > 165) {
@@ -485,13 +726,11 @@ function repairHtmlDeterministically(params: {
     notes.push(`Normalized meta description length to ${fixed.length} characters.`);
   }
 
-  // 3. Enforce canonical
   if (!$('link[rel="canonical"]').length) {
     $('head').append(`<link rel="canonical" href="${url}" />`);
     notes.push('Added missing self-referencing canonical tag.');
   }
 
-  // 4. Enforce single H1
   const h1s = $('h1');
   if (h1s.length > 1) {
     h1s.slice(1).each((_, el) => {
@@ -501,12 +740,11 @@ function repairHtmlDeterministically(params: {
     notes.push('Demoted duplicate H1 tags to H2 for clean heading hierarchy.');
   }
 
-  // 5. Enforce image alt text
   let altFixed = 0;
   $('img').each((idx, el) => {
     const alt = ($(el).attr('alt') || '').trim();
     if (!alt) {
-      $(el).attr('alt', `${brand.brandName} visual ${idx + 1}`);
+      $(el).attr('alt', `${brand.brandName} photo ${idx + 1}`);
       altFixed += 1;
     }
   });
@@ -514,7 +752,6 @@ function repairHtmlDeterministically(params: {
     notes.push(`Added descriptive alt text to ${altFixed} image(s).`);
   }
 
-  // 6. Enforce Answer-First opening paragraph length
   const firstMainP = $('main p, article p').first();
   if (firstMainP.length) {
     const txt = firstMainP.text().replace(/\s+/g, ' ').trim();
@@ -597,18 +834,16 @@ export async function runFullWebsiteUpgrade(params: {
   }
 
   const updatedDateIso = new Date().toISOString();
-
-  // Sort so `/` is always first
   const orderedPages = [...selectedPages].sort((a, b) => (a.path === '/' ? -1 : b.path === '/' ? 1 : a.path.localeCompare(b.path)));
 
   const navMeta = orderedPages.map((p) => {
     const filePath = pathToOutputFilePath(p.path);
     const $ = cheerio.load(p.html);
-    const rawTitle = $('title').first().text().trim();
+    const rawTitle = cleanTextWithSpaces($('title').first().html() || $('title').first().text());
     return {
       path: p.path,
       filePath,
-      label: deriveNavLabel(p.path, rawTitle),
+      label: deriveCleanNavLabel(p.path, rawTitle, brandProfile.brandName),
     };
   });
 
@@ -634,7 +869,6 @@ export async function runFullWebsiteUpgrade(params: {
     return bp;
   });
 
-  // Sync nav labels from blueprints
   const finalNavPages = blueprints.map((bp) => ({
     label: bp.navLabel,
     path: bp.path,

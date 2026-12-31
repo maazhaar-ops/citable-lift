@@ -18,6 +18,18 @@ interface BeforeAfterPreviewProps {
 type ViewMode = 'after' | 'split' | 'before';
 type ViewportSize = 'desktop' | 'tablet' | 'mobile';
 
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result === 'string') resolve(reader.result);
+      else reject(new Error('Could not encode preview asset.'));
+    };
+    reader.onerror = () => reject(reader.error || new Error('FileReader failed'));
+    reader.readAsDataURL(blob);
+  });
+}
+
 function injectPreviewBridge(html: string, cssContent: string, assetUrlMap: Record<string, string>): string {
   let out = html;
 
@@ -27,10 +39,10 @@ function injectPreviewBridge(html: string, cssContent: string, assetUrlMap: Reco
     `<style>${cssContent}</style>`
   );
 
-  // Replace relative assets/images/... references with authenticated blob URLs or fallback SVGs
-  for (const [localPath, resolvedUrl] of Object.entries(assetUrlMap)) {
+  // Replace relative assets/images/... references with self-contained data: URIs (work inside sandboxed iframes!)
+  for (const [localPath, resolvedDataUrl] of Object.entries(assetUrlMap)) {
     const escaped = localPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    out = out.replace(new RegExp(`(?:\\.\\.\\/|\\.\\/)*${escaped}`, 'g'), resolvedUrl);
+    out = out.replace(new RegExp(`(?:\\.\\.\\/|\\.\\/)*${escaped}`, 'g'), resolvedDataUrl);
   }
 
   // Intercept internal page navigation inside the preview iframe
@@ -87,7 +99,9 @@ export function BeforeAfterPreview({
   const cssFile = useMemo(() => files.find((f) => f.filePath === 'assets/styles.css'), [files]);
 
   const [activeFilePath, setActiveFilePath] = useState<string>(htmlFiles[0]?.filePath || 'index.html');
-  const [viewMode, setViewMode] = useState<ViewMode>('split');
+  const [viewMode, setViewMode] = useState<ViewMode>(() =>
+    typeof window !== 'undefined' && window.innerWidth < 960 ? 'after' : 'split'
+  );
   const [viewport, setViewport] = useState<ViewportSize>('desktop');
   const [assetUrls, setAssetUrls] = useState<Record<string, string>>({});
 
@@ -97,10 +111,9 @@ export function BeforeAfterPreview({
     }
   }, [htmlFiles, activeFilePath]);
 
-  // Load authenticated blob URLs for site assets (falling back immediately to SVG data URIs)
+  // Load self-contained data: URIs for all preview assets so sandbox="allow-scripts" iframes NEVER break images!
   useEffect(() => {
     let cancelled = false;
-    const createdObjectUrls: string[] = [];
 
     const initialMap: Record<string, string> = {};
     for (const asset of assets) {
@@ -112,7 +125,6 @@ export function BeforeAfterPreview({
     }
     setAssetUrls(initialMap);
 
-    // Fetch remote image binaries via authenticated proxy for URL-crawled assets
     (async () => {
       const updates: Record<string, string> = {};
       for (const asset of assets) {
@@ -120,11 +132,11 @@ export function BeforeAfterPreview({
         try {
           const blob = await apiBlob(`/api/projects/${project.id}/assets/${asset.id}`);
           if (cancelled) return;
-          const objUrl = URL.createObjectURL(blob);
-          createdObjectUrls.push(objUrl);
-          updates[asset.localPath] = objUrl;
+          const dataUrl = await blobToDataUrl(blob);
+          if (cancelled) return;
+          updates[asset.localPath] = dataUrl;
         } catch {
-          // keep clean SVG fallback already set
+          // keep clean SVG fallback already populated
         }
       }
       if (!cancelled && Object.keys(updates).length > 0) {
@@ -134,7 +146,6 @@ export function BeforeAfterPreview({
 
     return () => {
       cancelled = true;
-      for (const u of createdObjectUrls) URL.revokeObjectURL(u);
     };
   }, [project.id, assets]);
 
@@ -214,12 +225,11 @@ export function BeforeAfterPreview({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {/* View Mode */}
           <div className="flex rounded-lg border border-stone-200 bg-[#FAF8F5] p-0.5">
             {(
               [
-                { id: 'split', label: 'Before / After', icon: Columns2 },
                 { id: 'after', label: 'Upgraded', icon: Monitor },
+                { id: 'split', label: 'Side-by-Side', icon: Columns2 },
                 { id: 'before', label: 'Original', icon: Monitor },
               ] as const
             ).map((opt) => (
@@ -238,8 +248,7 @@ export function BeforeAfterPreview({
             ))}
           </div>
 
-          {/* Viewport Switcher */}
-          <div className="flex rounded-lg border border-stone-200 bg-[#FAF8F5] p-0.5">
+          <div className="hidden rounded-lg border border-stone-200 bg-[#FAF8F5] p-0.5 sm:flex">
             {(
               [
                 { id: 'desktop', icon: Monitor, label: 'Desktop' },
@@ -274,7 +283,7 @@ export function BeforeAfterPreview({
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-stone-700 hover:bg-stone-50"
             >
-              Open Live Original
+              Original Site
               <ExternalLink className="h-3 w-3" />
             </a>
           )}
@@ -282,33 +291,31 @@ export function BeforeAfterPreview({
       </div>
 
       {/* Preview Canvases */}
-      <div
-        className={`grid gap-4 ${viewMode === 'split' ? 'lg:grid-cols-2' : 'grid-cols-1'}`}
-      >
+      <div className={`grid gap-4 ${viewMode === 'split' ? 'lg:grid-cols-2' : 'grid-cols-1'}`}>
         {(viewMode === 'split' || viewMode === 'before') && (
           <div className="studio-card flex flex-col overflow-hidden">
-            <div className="flex items-center justify-between border-b border-stone-200 bg-[#F4F0E8]/70 px-4 py-2.5">
-              <div className="flex items-center gap-2">
-                <span className="rounded-full bg-stone-200 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-stone-700">
+            <div className="flex items-center justify-between gap-2 border-b border-stone-200 bg-[#F4F0E8]/70 px-4 py-2.5">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="shrink-0 rounded-full bg-stone-200 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-stone-700">
                   Before
                 </span>
                 <span className="truncate font-mono text-[11px] text-stone-600">
-                  {matchingSnapshot?.path || '/'} (Sandboxed Snapshot)
+                  {matchingSnapshot?.path || '/'}
                 </span>
               </div>
               {project.beforeAudit && (
-                <span className="text-xs font-bold text-stone-600">
-                  Score: {project.beforeAudit.scores.overall}/100
+                <span className="shrink-0 text-xs font-bold text-stone-600">
+                  {project.beforeAudit.scores.overall}/100
                 </span>
               )}
             </div>
-            <div className="flex flex-1 justify-center bg-stone-100 p-3">
+            <div className="flex flex-1 justify-center bg-stone-100 p-2 sm:p-3">
               <iframe
                 title="Before website snapshot preview"
                 sandbox=""
                 srcDoc={beforeSrcDoc}
                 style={{ width: frameWidth, maxWidth: '100%' }}
-                className="h-[680px] rounded-xl border border-stone-300 bg-white shadow-sm transition-all"
+                className="h-[720px] rounded-xl border border-stone-300 bg-white shadow-sm transition-all"
               />
             </div>
           </div>
@@ -316,28 +323,28 @@ export function BeforeAfterPreview({
 
         {(viewMode === 'split' || viewMode === 'after') && (
           <div className="studio-card flex flex-col overflow-hidden">
-            <div className="flex items-center justify-between border-b border-stone-200 bg-emerald-50/70 px-4 py-2.5">
-              <div className="flex items-center gap-2">
-                <span className="rounded-full bg-emerald-700 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white">
+            <div className="flex items-center justify-between gap-2 border-b border-stone-200 bg-emerald-50/70 px-4 py-2.5">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="shrink-0 rounded-full bg-emerald-700 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white">
                   After
                 </span>
                 <span className="truncate font-mono text-[11px] text-emerald-950">
-                  {activeFile?.filePath} (Interactive Rebuild)
+                  {activeFile?.filePath}
                 </span>
               </div>
               {project.afterAudit && (
-                <span className="text-xs font-bold text-emerald-800">
-                  Score: {project.afterAudit.scores.overall}/100
+                <span className="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-bold text-emerald-800">
+                  {project.afterAudit.scores.overall}/100
                 </span>
               )}
             </div>
-            <div className="flex flex-1 justify-center bg-stone-100 p-3">
+            <div className="flex flex-1 justify-center bg-stone-100 p-2 sm:p-3">
               <iframe
                 title="After upgraded website preview"
                 sandbox="allow-scripts"
                 srcDoc={afterSrcDoc}
                 style={{ width: frameWidth, maxWidth: '100%' }}
-                className="h-[680px] rounded-xl border border-emerald-200 bg-white shadow-sm transition-all"
+                className="h-[720px] rounded-xl border border-emerald-200 bg-white shadow-sm transition-all"
               />
             </div>
           </div>

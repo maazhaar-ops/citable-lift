@@ -2,11 +2,17 @@ import JSZip from 'jszip';
 import { describe, expect, it } from 'vitest';
 import { parseUploadedWebsite } from '../uploadParser.js';
 import { buildDeployReadyZip } from '../zipPackager.js';
-import { createBrandFallbackSvg, extractBrandAndAssets, contrastRatio } from '../brandExtractor.js';
+import {
+  cleanTextWithSpaces,
+  createBrandFallbackSvg,
+  extractBrandAndAssets,
+  idealForegroundFor,
+} from '../brandExtractor.js';
+import { deriveCleanNavLabel } from '../siteUpgrader.js';
 import { applyPlaceholderReplacements, extractPlaceholders } from '../refiner.js';
 import type { ProjectAsset, ProjectFile } from '../../../shared/types.js';
 
-describe('Upload Parser, Brand Extractor, Refiner & ZIP Packager', () => {
+describe('Upload Parser, Brand Extractor, Nav Labels, Refiner & ZIP Packager', () => {
   it('parses a static website ZIP safely and ignores path traversal entries', async () => {
     const zip = new JSZip();
     zip.file('my-site/index.html', '<!doctype html><html><head><title>Old Site</title></head><body><h1>Hello</h1><p>Content here.</p></body></html>');
@@ -27,34 +33,52 @@ describe('Upload Parser, Brand Extractor, Refiner & ZIP Packager', () => {
     expect(parsed.robotsTxt).toContain('User-agent: *');
   });
 
-  it('extracts WCAG-accessible brand palette and social sameAs URLs from HTML', async () => {
+  it('preserves spaces across <br> and inline elements and produces clean word-boundary nav labels', () => {
+    expect(cleanTextWithSpaces('Car key trouble?<br><span>Let’s sort it.</span>')).toBe(
+      'Car key trouble? Let’s sort it.'
+    );
+    expect(deriveCleanNavLabel('/car-key-programming-london', 'Car Key Programming London')).toBe(
+      'Key Programming'
+    );
+    expect(deriveCleanNavLabel('/broken-car-key-extraction-london', 'Broken Car Key Extraction')).toBe(
+      'Broken Keys'
+    );
+    expect(deriveCleanNavLabel('/locked-out-of-your-car-london', 'Locked Out of Your Car London')).toBe(
+      'Car Lockout'
+    );
+    expect(idealForegroundFor('#f59e0b')).toBe('#111827');
+    expect(idealForegroundFor('#1e3a5f')).toBe('#ffffff');
+  });
+
+  it('extracts vibrant brand accent, UK phone, email, and social sameAs URLs from HTML', async () => {
     const html = `<!doctype html>
       <html>
         <head>
-          <title>Acme Labs | Analytics</title>
-          <meta name="theme-color" content="#f5f5dc" />
-          <style>:root { --accent: #ffdd00; } .btn { background: #1a56db; }</style>
+          <title>The Car Locksmith | Auto Locksmith London</title>
+          <style>.cta { background: #f59e0b; color: #111827; } header { background: #0f172a; }</style>
         </head>
         <body>
-          <header><img src="/logo.png" alt="Acme logo" /></header>
-          <a href="https://www.linkedin.com/company/acmelabs">LinkedIn</a>
-          <a href="https://github.com/acmelabs">GitHub</a>
-          <a href="mailto:team@acmelabs.example">Email</a>
+          <header><img src="/logo.png" alt="The Car Locksmith logo" /></header>
+          <h1>Car key trouble?<br>Let’s sort it.</h1>
+          <a href="tel:07700900412">Call 07700 900412</a>
+          <a href="https://www.linkedin.com/company/carlocksmith">LinkedIn</a>
+          <a href="mailto:help@carlocksmith.example">Email</a>
         </body>
       </html>`;
 
     const { brandProfile, images } = await extractBrandAndAssets({
-      origin: 'https://acmelabs.example',
-      domain: 'acmelabs.example',
+      origin: 'https://carlocksmith.example',
+      domain: 'carlocksmith.example',
       homepageHtml: html,
       fetchExternalCss: false,
     });
 
-    expect(brandProfile.brandName).toBe('Acme Labs');
-    expect(contrastRatio(brandProfile.primaryColor, '#ffffff')).toBeGreaterThanOrEqual(4.5);
-    expect(brandProfile.sameAsUrls).toContain('https://www.linkedin.com/company/acmelabs');
-    expect(brandProfile.sameAsUrls).toContain('https://github.com/acmelabs');
-    expect(brandProfile.contactEmail).toBe('team@acmelabs.example');
+    expect(brandProfile.brandName).toBe('The Car Locksmith');
+    expect(brandProfile.accentColor).toBe('#f59e0b');
+    expect(brandProfile.contactPhone).toBe('07700900412');
+    expect(brandProfile.contactEmail).toBe('help@carlocksmith.example');
+    expect(brandProfile.tagline).toBe('Car key trouble? Let’s sort it.');
+    expect(brandProfile.sameAsUrls).toContain('https://www.linkedin.com/company/carlocksmith');
     expect(images.some((i) => i.role === 'logo')).toBe(true);
   });
 

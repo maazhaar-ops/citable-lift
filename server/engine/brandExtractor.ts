@@ -6,7 +6,7 @@ import type {
   NavLinkItem,
   TestimonialItem,
 } from '../../shared/types.js';
-import { safeFetchText } from './fetcher.js';
+import { runWithConcurrency, safeFetchImageBinary, safeFetchText } from './fetcher.js';
 
 const SOCIAL_DOMAINS = [
   'linkedin.com',
@@ -26,6 +26,15 @@ const SOCIAL_DOMAINS = [
 
 const HEX_COLOR_RE = /#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b/g;
 
+export function cleanTextWithSpaces(htmlFragment: string): string {
+  if (!htmlFragment) return '';
+  const spaced = htmlFragment
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<\/(p|div|li|h[1-6]|span|strong|em|a|td|th|dt|dd|section|article|header)>/gi, '</$1> ');
+  const $ = cheerio.load(`<div>${spaced}</div>`);
+  return $('div').text().replace(/\s+/g, ' ').trim();
+}
+
 function expandHex(hex: string): string {
   const clean = hex.trim().toLowerCase();
   if (clean.length === 4) {
@@ -42,7 +51,7 @@ function hexToRgb(hex: string): [number, number, number] {
   return [r, g, b];
 }
 
-function relativeLuminance(hex: string): number {
+export function relativeLuminance(hex: string): number {
   const [r, g, b] = hexToRgb(hex).map((v) => {
     const s = v / 255;
     return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
@@ -56,6 +65,13 @@ export function contrastRatio(hex1: string, hex2: string): number {
   const lighter = Math.max(l1, l2);
   const darker = Math.min(l1, l2);
   return (lighter + 0.05) / (darker + 0.05);
+}
+
+/** Pick crisp dark or white text on top of any brand background color */
+export function idealForegroundFor(bgHex: string): '#111827' | '#ffffff' {
+  const darkContrast = contrastRatio(bgHex, '#111827');
+  const lightContrast = contrastRatio(bgHex, '#ffffff');
+  return darkContrast >= lightContrast ? '#111827' : '#ffffff';
 }
 
 function colorSaturation(hex: string): number {
@@ -87,6 +103,15 @@ export function ensureAccessiblePrimary(hex: string, background = '#ffffff'): st
   return contrastRatio(candidate, background) >= 4.5 ? candidate : '#1c1917';
 }
 
+/** Preserve vivid brand accent color (e.g. gold, amber, blue, emerald) without turning yellow into mud */
+export function normalizeBrandSwatch(hex: string, fallback: string): string {
+  const clean = expandHex(hex);
+  if (!/^#[0-9a-f]{6}$/i.test(clean)) return fallback;
+  const lum = relativeLuminance(clean);
+  if (lum > 0.92) return fallback;
+  return clean;
+}
+
 export function createBrandFallbackSvg(params: {
   brandName: string;
   label: string;
@@ -96,45 +121,56 @@ export function createBrandFallbackSvg(params: {
 }): string {
   const esc = (s: string) =>
     s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-  const primary = /^#[0-9a-f]{6}$/i.test(params.primaryColor) ? params.primaryColor : '#1c1917';
-  const accent = /^#[0-9a-f]{6}$/i.test(params.accentColor) ? params.accentColor : '#b45309';
+  const primary = /^#[0-9a-f]{6}$/i.test(params.primaryColor) ? params.primaryColor : '#0f172a';
+  const accent = /^#[0-9a-f]{6}$/i.test(params.accentColor) ? params.accentColor : '#f59e0b';
+  const accentFg = idealForegroundFor(accent);
 
   if (params.role === 'logo') {
-    const initial = esc((params.brandName.trim()[0] || 'C').toUpperCase());
-    return `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="44" viewBox="0 0 160 44" role="img" aria-label="${esc(params.brandName)} logo">
-  <rect x="2" y="4" width="36" height="36" rx="10" fill="${primary}"/>
-  <circle cx="29" cy="13" r="5" fill="${accent}"/>
-  <text x="20" y="28" text-anchor="middle" fill="#ffffff" font-family="system-ui, sans-serif" font-size="18" font-weight="700">${initial}</text>
-  <text x="48" y="28" fill="${primary}" font-family="Georgia, serif" font-size="16" font-weight="700">${esc(params.brandName.slice(0, 14))}</text>
+    const initials = esc(
+      params.brandName
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 2)
+        .map((w) => w[0])
+        .join('')
+        .toUpperCase() || 'C'
+    );
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40" role="img" aria-label="${esc(params.brandName)} emblem">
+  <rect width="40" height="40" rx="10" fill="${primary}"/>
+  <circle cx="31" cy="9" r="4.5" fill="${accent}"/>
+  <text x="20" y="25" text-anchor="middle" fill="#ffffff" font-family="system-ui, -apple-system, sans-serif" font-size="15" font-weight="800">${initials}</text>
 </svg>`;
   }
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540" role="img" aria-label="${esc(params.label)}">
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="600" viewBox="0 0 960 600" role="img" aria-label="${esc(params.label)}">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="${primary}" stop-opacity="0.12"/>
-      <stop offset="100%" stop-color="${accent}" stop-opacity="0.18"/>
+    <linearGradient id="g1" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="${primary}"/>
+      <stop offset="100%" stop-color="#0f172a"/>
     </linearGradient>
   </defs>
-  <rect width="960" height="540" rx="24" fill="#f8f6f2"/>
-  <rect width="960" height="540" rx="24" fill="url(#bg)"/>
-  <circle cx="780" cy="120" r="140" fill="${accent}" fill-opacity="0.14"/>
-  <circle cx="170" cy="430" r="110" fill="${primary}" fill-opacity="0.1"/>
-  <rect x="88" y="130" width="784" height="280" rx="18" fill="#ffffff" fill-opacity="0.92" stroke="${primary}" stroke-opacity="0.15"/>
-  <rect x="128" y="176" width="140" height="14" rx="7" fill="${accent}"/>
-  <text x="128" y="246" fill="${primary}" font-family="Georgia, serif" font-size="34" font-weight="700">${esc(params.brandName.slice(0, 32))}</text>
-  <text x="128" y="294" fill="#57534e" font-family="system-ui, sans-serif" font-size="20">${esc(params.label.slice(0, 58))}</text>
-  <rect x="128" y="330" width="180" height="36" rx="10" fill="${primary}"/>
+  <rect width="960" height="600" rx="24" fill="url(#g1)"/>
+  <circle cx="820" cy="110" r="170" fill="${accent}" fill-opacity="0.22"/>
+  <circle cx="140" cy="510" r="140" fill="${accent}" fill-opacity="0.14"/>
+  <rect x="64" y="64" width="160" height="34" rx="17" fill="${accent}"/>
+  <text x="144" y="86" text-anchor="middle" fill="${accentFg}" font-family="system-ui, sans-serif" font-size="14" font-weight="700">VERIFIED SERVICE</text>
+  <text x="64" y="220" fill="#ffffff" font-family="Georgia, serif" font-size="44" font-weight="700">${esc(params.brandName.slice(0, 28))}</text>
+  <text x="64" y="274" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="22">${esc(params.label.slice(0, 56))}</text>
+  <rect x="64" y="340" width="832" height="190" rx="16" fill="#ffffff" fill-opacity="0.08" stroke="#ffffff" stroke-opacity="0.16"/>
+  <circle cx="116" cy="404" r="18" fill="${accent}"/>
+  <text x="154" y="411" fill="#ffffff" font-family="system-ui, sans-serif" font-size="20" font-weight="600">Clear answers, upfront details, and direct local support</text>
+  <circle cx="116" cy="468" r="18" fill="#10b981"/>
+  <text x="154" y="475" fill="#e2e8f0" font-family="system-ui, sans-serif" font-size="18">Fast response on desktop &amp; mobile devices</text>
 </svg>`;
 }
 
 function guessBusinessType(text: string): BusinessCategory {
   const lower = text.toLowerCase();
-  if (/\b(shop|cart|add to cart|free shipping|store|checkout|catalog)\b/.test(lower)) return 'ecommerce';
-  if (/\b(saas|api|dashboard|workspace|integrations|pricing per seat|free trial|software)\b/.test(lower)) return 'saas';
-  if (/\b(plumber|clinic|dentist|salon|restaurant|roofing|repair|local|near you|emergency|book an appointment|serving)\b/.test(lower)) {
+  if (/\b(locksmith|plumber|electrician|clinic|dentist|salon|restaurant|roofing|repair|towing|handyman|mobile auto|near you|emergency|london|call us|serving|book an appointment)\b/.test(lower)) {
     return 'local_service';
   }
+  if (/\b(shop|cart|add to cart|free shipping|store|checkout|catalog)\b/.test(lower)) return 'ecommerce';
+  if (/\b(saas|api|dashboard|workspace|integrations|pricing per seat|free trial|software)\b/.test(lower)) return 'saas';
   if (/\b(agency|consulting|studio|clients|case studies|retainer)\b/.test(lower)) return 'agency';
   if (/\b(podcast|newsletter|portfolio|author|coach|creator|blog)\b/.test(lower)) return 'creator';
   return 'organization';
@@ -143,12 +179,11 @@ function guessBusinessType(text: string): BusinessCategory {
 function pickPaletteFromCss(cssText: string, themeColor?: string): { primary: string; accent: string } {
   const counts = new Map<string, number>();
   const matches = cssText.match(HEX_COLOR_RE) || [];
-  for (const m of matches.slice(0, 800)) {
+  for (const m of matches.slice(0, 1200)) {
     const hex = expandHex(m);
     const lum = relativeLuminance(hex);
     const sat = colorSaturation(hex);
-    // Filter out near-white, near-black, and pure neutral grays
-    if (lum > 0.88 || lum < 0.03 || sat < 0.16) continue;
+    if (lum > 0.90 || lum < 0.02 || sat < 0.18) continue;
     counts.set(hex, (counts.get(hex) || 0) + 1);
   }
 
@@ -156,24 +191,51 @@ function pickPaletteFromCss(cssText: string, themeColor?: string): { primary: st
     .sort((a, b) => b[1] - a[1])
     .map(([hex]) => hex);
 
-  const rawPrimary =
+  const vividColor = ranked.find((c) => colorSaturation(c) >= 0.45 && relativeLuminance(c) >= 0.12 && relativeLuminance(c) <= 0.78);
+  const darkBrandColor = ranked.find((c) => relativeLuminance(c) < 0.22);
+
+  const themeValid =
     themeColor && /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(themeColor.trim())
       ? expandHex(themeColor.trim())
-      : ranked[0] || '#1f3a52';
+      : null;
 
-  const rawAccent =
-    ranked.find((c) => c !== rawPrimary && contrastRatio(c, rawPrimary) > 1.35) || '#b45309';
+  // Keep a refined dark primary for headers/links and a vivid authentic brand accent for buttons/highlights
+  const primary = darkBrandColor
+    ? normalizeBrandSwatch(darkBrandColor, '#0f172a')
+    : themeValid && relativeLuminance(themeValid) < 0.35
+      ? themeValid
+      : '#0f172a';
 
-  return {
-    primary: ensureAccessiblePrimary(rawPrimary, '#ffffff'),
-    accent: ensureAccessiblePrimary(rawAccent, '#ffffff'),
-  };
+  const accent = vividColor
+    ? normalizeBrandSwatch(vividColor, '#d97706')
+    : themeValid && relativeLuminance(themeValid) >= 0.25 && relativeLuminance(themeValid) <= 0.85
+      ? themeValid
+      : ranked[0]
+        ? normalizeBrandSwatch(ranked[0], '#d97706')
+        : '#d97706';
+
+  return { primary, accent };
 }
 
-function sanitizeImageFilename(index: number, url: string, role: string): string {
+function sanitizeImageFilename(index: number, url: string, role: string, mimeType?: string): string {
+  const mimeExtMap: Record<string, string> = {
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/jpg': 'jpg',
+    'image/webp': 'webp',
+    'image/gif': 'gif',
+    'image/svg+xml': 'svg',
+    'image/avif': 'avif',
+  };
+  const fromMime = mimeType ? mimeExtMap[mimeType.toLowerCase()] : undefined;
   const extMatch = url.split('?')[0].match(/\.(png|jpe?g|webp|gif|svg|avif)$/i);
-  const ext = extMatch ? extMatch[1].toLowerCase().replace('jpeg', 'jpg') : 'png';
+  const ext = fromMime || (extMatch ? extMatch[1].toLowerCase().replace('jpeg', 'jpg') : 'png');
   return `assets/images/${role}-${index + 1}.${ext}`;
+}
+
+export interface VerifiedExtractedImage extends ExtractedImageRef {
+  mimeType: string;
+  inlineDataBase64?: string;
 }
 
 export async function extractBrandAndAssets(params: {
@@ -187,20 +249,19 @@ export async function extractBrandAndAssets(params: {
   fetchExternalCss?: boolean;
 }): Promise<{
   brandProfile: BrandProfile;
-  images: ExtractedImageRef[];
+  images: VerifiedExtractedImage[];
 }> {
   const { origin, domain, homepageHtml, extraCssText = '', fetchExternalCss = true } = params;
   const $ = cheerio.load(homepageHtml);
 
   let cssCorpus = extraCssText + '\n';
   $('style').each((_, el) => {
-    cssCorpus += ($(el).html() || '').slice(0, 30_000) + '\n';
+    cssCorpus += ($(el).html() || '').slice(0, 35_000) + '\n';
   });
   $('[style]').each((_, el) => {
     cssCorpus += ($(el).attr('style') || '') + '\n';
   });
 
-  // Optionally fetch up to 2 same-origin external stylesheets for accurate palette/font detection
   if (fetchExternalCss) {
     const stylesheetUrls: string[] = [];
     $('link[rel="stylesheet"]').each((_, el) => {
@@ -208,7 +269,7 @@ export async function extractBrandAndAssets(params: {
       if (!href) return;
       try {
         const resolved = new URL(href, origin);
-        if (resolved.origin === origin && stylesheetUrls.length < 2) {
+        if (resolved.origin === origin && stylesheetUrls.length < 3) {
           stylesheetUrls.push(resolved.toString());
         }
       } catch {
@@ -229,7 +290,6 @@ export async function extractBrandAndAssets(params: {
   const themeColor = $('meta[name="theme-color"]').attr('content')?.trim();
   const palette = pickPaletteFromCss(cssCorpus, themeColor);
 
-  // Detect Google Fonts or font families
   let headingFont = 'Fraunces';
   let bodyFont = 'Plus Jakarta Sans';
   $('link[href*="fonts.googleapis.com"]').each((_, el) => {
@@ -242,10 +302,10 @@ export async function extractBrandAndAssets(params: {
     else if (families[0]) bodyFont = families[0];
   });
 
-  const titleRaw = $('title').first().text().replace(/\s+/g, ' ').trim();
+  const titleRaw = cleanTextWithSpaces($('title').first().html() || $('title').first().text());
   const ogSiteName = $('meta[property="og:site_name"]').attr('content')?.trim() || '';
-  const h1Text = $('h1').first().text().replace(/\s+/g, ' ').trim();
-  const metaDesc = $('meta[name="description"]').attr('content')?.trim() || '';
+  const h1Text = cleanTextWithSpaces($('h1').first().html() || $('h1').first().text());
+  const metaDesc = ($('meta[name="description"]').attr('content') || '').replace(/\s+/g, ' ').trim();
 
   const fallbackBrand =
     ogSiteName ||
@@ -256,7 +316,6 @@ export async function extractBrandAndAssets(params: {
 
   const brandName = fallbackBrand.slice(0, 80);
 
-  // Extract social sameAs URLs
   const sameAsSet = new Set<string>();
   $('a[href]').each((_, el) => {
     const href = ($(el).attr('href') || '').trim();
@@ -265,7 +324,6 @@ export async function extractBrandAndAssets(params: {
       const u = new URL(href);
       const host = u.hostname.replace(/^www\./, '').toLowerCase();
       if (SOCIAL_DOMAINS.some((sd) => host === sd || host.endsWith(`.${sd}`))) {
-        // Avoid generic share intents
         if (!/\/(share|intent|sharer)/i.test(u.pathname)) {
           sameAsSet.add(u.toString().replace(/\/$/, ''));
         }
@@ -275,7 +333,6 @@ export async function extractBrandAndAssets(params: {
     }
   });
 
-  // Extract existing JSON-LD sameAs if present
   $('script[type="application/ld+json"]').each((_, el) => {
     try {
       const parsed = JSON.parse($(el).html() || '{}');
@@ -300,24 +357,26 @@ export async function extractBrandAndAssets(params: {
     }
   });
 
-  // Extract contact details
-  const bodyText = $('body').text().replace(/\s+/g, ' ');
+  const bodyText = cleanTextWithSpaces($('body').html() || '');
   const emailMatch = bodyText.match(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i);
   const mailtoHref = $('a[href^="mailto:"]').first().attr('href')?.replace(/^mailto:/i, '').split('?')[0] || '';
   const contactEmail = (mailtoHref || emailMatch?.[0] || '').trim();
 
-  const telHref = $('a[href^="tel:"]').first().attr('href')?.replace(/^tel:/i, '') || '';
-  const phoneMatch = bodyText.match(/(?:\+\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}/);
+  // Support both UK (+44 / 07xxx / 020) and US/international phone numbers
+  const telHref = $('a[href^="tel:"]').first().attr('href')?.replace(/^tel:/i, '').trim() || '';
+  const phoneMatch = bodyText.match(
+    /(?:\+44\s?\d{2,4}|\b0[1237]\d{2,3}|\+\d{1,3}[\s.-]?\(?\d{2,4}\)?|\(\d{3}\))[\s.-]?\d{3,4}[\s.-]?\d{3,4}/
+  );
   const contactPhone = (telHref || phoneMatch?.[0] || '').trim();
 
-  // Extract nav links
   const navLinks: NavLinkItem[] = [];
   const seenPaths = new Set<string>();
   $('header nav a[href], nav a[href]').each((_, el) => {
     if (navLinks.length >= 7) return;
     const href = ($(el).attr('href') || '').trim();
-    const label = $(el).text().replace(/\s+/g, ' ').trim();
-    if (!href || !label || label.length > 32 || href.startsWith('#') || href.startsWith('mailto:') || href.startsWith('tel:')) return;
+    const label = cleanTextWithSpaces($(el).html() || $(el).text());
+    if (!href || !label || label.length > 34 || href.startsWith('#') || href.startsWith('mailto:') || href.startsWith('tel:')) return;
+    if (/privacy|terms|cookie|gdpr|sitemap|login|sign in/i.test(label)) return;
     try {
       const u = new URL(href, origin);
       if (u.origin !== origin) return;
@@ -330,24 +389,30 @@ export async function extractBrandAndAssets(params: {
     }
   });
 
-  // Extract images (logo + hero + content)
-  const images: ExtractedImageRef[] = [];
+  // Discover candidate images (logo + hero + content)
+  const rawCandidates: {
+    originalUrl: string;
+    alt: string;
+    width: number;
+    height: number;
+    role: 'logo' | 'hero' | 'content';
+  }[] = [];
   const seenImgUrls = new Set<string>();
 
-  const registerImage = (rawSrc: string, alt: string, role: 'logo' | 'hero' | 'content', w = 0, h = 0) => {
-    if (!rawSrc || rawSrc.startsWith('data:image/gif') || images.length >= 10) return;
+  const registerCandidate = (rawSrc: string, alt: string, role: 'logo' | 'hero' | 'content', w = 0, h = 0) => {
+    if (!rawSrc || rawSrc.startsWith('data:image/gif') || rawSrc.startsWith('data:image/svg+xml;base64,PHN2ZyB4bWxucz0i')) return;
+    if (rawCandidates.length >= 8) return;
     try {
       const resolved = rawSrc.startsWith('data:') ? rawSrc : new URL(rawSrc, origin).toString();
       if (seenImgUrls.has(resolved)) return;
-      if (!resolved.startsWith('http://') && !resolved.startsWith('https://') && !resolved.startsWith('data:')) return;
-      if (/pixel|spacer|tracking|analytics|1x1/i.test(resolved)) return;
+      if (!resolved.startsWith('http://') && !resolved.startsWith('https://')) return;
+      if (/pixel|spacer|tracking|analytics|1x1|gravatar|emoji|badge|stars|icon-sm/i.test(resolved)) return;
       seenImgUrls.add(resolved);
-      images.push({
+      rawCandidates.push({
         originalUrl: resolved,
-        localPath: sanitizeImageFilename(images.length, resolved, role),
-        alt: alt.trim() || `${brandName} ${role === 'logo' ? 'brand logo' : 'website visual'}`,
-        width: w || (role === 'logo' ? 160 : 960),
-        height: h || (role === 'logo' ? 44 : 540),
+        alt: alt.trim() || `${brandName} ${role === 'logo' ? 'logo' : 'service photo'}`,
+        width: w || (role === 'logo' ? 140 : 960),
+        height: h || (role === 'logo' ? 40 : 600),
         role,
       });
     } catch {
@@ -355,62 +420,94 @@ export async function extractBrandAndAssets(params: {
     }
   };
 
-  // Logo candidate
   const logoImg = $('header img, nav img, img[class*="logo" i], img[alt*="logo" i]').first();
   if (logoImg.length) {
-    registerImage(
+    registerCandidate(
       logoImg.attr('src') || logoImg.attr('data-src') || '',
       logoImg.attr('alt') || `${brandName} logo`,
       'logo',
-      Number(logoImg.attr('width')) || 160,
-      Number(logoImg.attr('height')) || 44
+      Number(logoImg.attr('width')) || 140,
+      Number(logoImg.attr('height')) || 40
     );
   }
 
-  // Hero candidate (og:image or first large main img)
   const ogImg = $('meta[property="og:image"]').attr('content')?.trim() || '';
   if (ogImg) {
-    registerImage(ogImg, `${brandName} featured overview`, 'hero', 1200, 630);
+    registerCandidate(ogImg, `${brandName} featured visual`, 'hero', 1200, 630);
   }
 
   $('main img, article img, section img, img').each((_, el) => {
-    if (images.length >= 8) return;
+    if (rawCandidates.length >= 8) return;
     const src = $(el).attr('src') || $(el).attr('data-src') || '';
     const alt = $(el).attr('alt') || '';
     const w = Number($(el).attr('width')) || 0;
     const h = Number($(el).attr('height')) || 0;
-    if (w > 0 && w < 40 && h > 0 && h < 40) return;
-    const role: 'hero' | 'content' = images.some((i) => i.role === 'hero') ? 'content' : 'hero';
-    registerImage(src, alt, role, w || 960, h || 540);
+    if ((w > 0 && w < 80) || (h > 0 && h < 60)) return;
+    const role: 'hero' | 'content' = rawCandidates.some((i) => i.role === 'hero') ? 'content' : 'hero';
+    registerCandidate(src, alt, role, w || 960, h || 600);
   });
 
-  // Harvest existing proof stats & quotes if present
+  // Pre-verify candidate images during URL crawl so we NEVER ship broken <img> tags!
+  const verifiedImages: VerifiedExtractedImage[] = [];
+  if (fetchExternalCss && rawCandidates.length > 0) {
+    const checked = await runWithConcurrency(rawCandidates.slice(0, 6), 4, async (cand, idx) => {
+      const bin = await safeFetchImageBinary(cand.originalUrl, { timeoutMs: 4500, maxBytes: 1_500_000 });
+      if (!bin.ok || bin.buffer.byteLength < 250) return null;
+      const localPath = sanitizeImageFilename(idx, cand.originalUrl, cand.role, bin.contentType);
+      return {
+        ...cand,
+        localPath,
+        mimeType: bin.contentType || 'image/png',
+        // Cache compact images (<= 160 KB) inline so preview and ZIP work instantly even across cold starts
+        inlineDataBase64: bin.buffer.byteLength <= 160_000 ? bin.buffer.toString('base64') : undefined,
+      } satisfies VerifiedExtractedImage;
+    });
+    for (const item of checked) {
+      if (item) verifiedImages.push(item);
+    }
+  } else {
+    rawCandidates.forEach((cand, idx) => {
+      verifiedImages.push({
+        ...cand,
+        localPath: sanitizeImageFilename(idx, cand.originalUrl, cand.role),
+        mimeType: cand.originalUrl.endsWith('.svg') ? 'image/svg+xml' : 'image/png',
+      });
+    });
+  }
+
+  // Extract real proof facts & metrics from the page
   const statLines: string[] = [];
-  $('p, li').each((_, el) => {
-    if (statLines.length >= 4) return;
-    const t = $(el).text().replace(/\s+/g, ' ').trim();
-    if (t.length >= 20 && t.length <= 160 && /\b\d+(?:\.\d+)?%|\$\d[\d,.]*|\b\d{1,3}(?:,\d{3})+\b|\b\d+x\b/i.test(t)) {
-      statLines.push(t);
+  $('p, li, h3, h4, strong').each((_, el) => {
+    if (statLines.length >= 6) return;
+    const t = cleanTextWithSpaces($(el).html() || $(el).text());
+    if (
+      t.length >= 14 &&
+      t.length <= 140 &&
+      /\b(?:\d+(?:\.\d+)?%|[£$€]\d[\d,.]*|\d{1,3}(?:,\d{3})+|\d+\+?\s*(?:mins?|minutes?|hours?|years?|days?|brands?|models?|stars?|reviews?|customers?|miles?)|24\/7)\b/i.test(t)
+    ) {
+      if (!statLines.some((s) => s.toLowerCase() === t.toLowerCase())) {
+        statLines.push(t);
+      }
     }
   });
 
   const testimonials: TestimonialItem[] = [];
-  $('blockquote').each((_, el) => {
-    if (testimonials.length >= 2) return;
-    const q = $(el).text().replace(/\s+/g, ' ').trim();
-    if (q.length >= 28 && q.length <= 320) {
+  $('blockquote, [class*="review" i] p, [class*="testimonial" i] p').each((_, el) => {
+    if (testimonials.length >= 3) return;
+    const q = cleanTextWithSpaces($(el).html() || $(el).text());
+    if (q.length >= 32 && q.length <= 300 && !testimonials.some((t) => t.quote === q)) {
       testimonials.push({ quote: q, author: 'Verified Customer', role: '' });
     }
   });
 
-  const logoRef = images.find((i) => i.role === 'logo') || null;
-  const businessType = guessBusinessType(`${titleRaw} ${metaDesc} ${bodyText.slice(0, 3000)}`);
+  const logoRef = verifiedImages.find((i) => i.role === 'logo') || null;
+  const businessType = guessBusinessType(`${titleRaw} ${metaDesc} ${bodyText.slice(0, 3500)}`);
 
   const brandProfile: BrandProfile = {
     brandName,
-    tagline: h1Text.slice(0, 120) || metaDesc.slice(0, 120) || `${brandName} — Trusted ${params.inferredIndustry || 'Solutions'}`,
-    summary: params.inferredSummary || metaDesc || `${brandName} (${domain}) website.`,
-    industry: params.inferredIndustry || 'Digital Business',
+    tagline: h1Text.slice(0, 120) || metaDesc.slice(0, 120) || `${brandName} — Trusted ${params.inferredIndustry || 'Services'}`,
+    summary: params.inferredSummary || metaDesc || `${brandName} (${domain}) official website.`,
+    industry: params.inferredIndustry || (businessType === 'local_service' ? 'Local Specialist Services' : 'Digital Business'),
     businessType,
     primaryColor: palette.primary,
     accentColor: palette.accent,
@@ -429,5 +526,5 @@ export async function extractBrandAndAssets(params: {
     navLinks,
   };
 
-  return { brandProfile, images };
+  return { brandProfile, images: verifiedImages };
 }

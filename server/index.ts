@@ -35,6 +35,7 @@ import { normalizeSiteUrl } from './engine/ssrfGuard.js';
 import { parseUploadedWebsite } from './engine/uploadParser.js';
 import { buildDeployReadyZip, resolveAssetBytes } from './engine/zipPackager.js';
 import { adminDb } from './lib/firebaseAdmin.js';
+import { hasGeminiKey } from './lib/gemini.js';
 import {
   type AuthedRequest,
   createRateLimiter,
@@ -159,7 +160,12 @@ async function rescoreProjectFiles(project: UpgradeProject, files: ProjectFile[]
 
 // Health check
 app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', service: 'citable-lift', timestamp: new Date().toISOString() });
+  res.json({
+    status: 'ok',
+    service: 'citable-lift',
+    aiConfigured: hasGeminiKey(),
+    timestamp: new Date().toISOString(),
+  });
 });
 
 // 1. Ingest live website URL (SSE streaming crawl + baseline Citable audit + brand extraction)
@@ -232,21 +238,7 @@ app.post('/api/projects/ingest-url', requireAuth, ingestLimiter, async (req: Aut
       });
     }
 
-    const assetList =
-      crawled.images.length > 0
-        ? crawled.images
-        : [
-            {
-              originalUrl: '',
-              localPath: 'assets/images/hero-1.svg',
-              alt: `${crawled.brandProfile.brandName} featured overview`,
-              width: 960,
-              height: 540,
-              role: 'hero' as const,
-            },
-          ];
-
-    for (const img of assetList.slice(0, 12)) {
+    for (const img of crawled.images.slice(0, 12)) {
       const ref = adminDb.collection('projectAssets').doc();
       const fallbackSvg = createBrandFallbackSvg({
         brandName: crawled.brandProfile.brandName,
@@ -260,11 +252,12 @@ app.post('/api/projects/ingest-url', requireAuth, ingestLimiter, async (req: Aut
         projectId,
         localPath: img.localPath,
         originalUrl: img.originalUrl,
-        mimeType: img.localPath.endsWith('.svg') ? 'image/svg+xml' : 'image/png',
+        mimeType: img.mimeType || (img.localPath.endsWith('.svg') ? 'image/svg+xml' : 'image/png'),
         role: img.role,
         alt: img.alt.slice(0, 280),
         width: img.width,
         height: img.height,
+        ...(img.inlineDataBase64 ? { inlineDataBase64: img.inlineDataBase64 } : {}),
         fallbackSvg,
         createdAt: now,
       });
@@ -553,8 +546,12 @@ app.post('/api/projects/:id/upgrade', requireAuth, async (req: AuthedRequest, re
       selectedPages.push({ path: snapshots[0].path, url: snapshots[0].url, html: snapshots[0].html });
     }
 
-    const logoAsset = assets.find((a) => a.role === 'logo') || null;
-    const heroAsset = assets.find((a) => a.role === 'hero') || assets[0] || null;
+    const logoAsset =
+      assets.find((a) => a.role === 'logo' && Boolean(a.inlineDataBase64 || a.originalUrl)) || null;
+    const heroAsset =
+      assets.find(
+        (a) => (a.role === 'hero' || a.role === 'content') && Boolean(a.inlineDataBase64 || a.originalUrl)
+      ) || null;
 
     const result = await runFullWebsiteUpgrade({
       origin: project.sourceUrl,
