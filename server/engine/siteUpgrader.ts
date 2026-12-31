@@ -11,7 +11,7 @@ import type {
 import { generateDeployReadme } from '../../shared/deployGuides.js';
 import { extractJsonFromText, GEMINI_MODEL, getGeminiClient } from '../lib/gemini.js';
 import { auditInMemoryStaticSite } from './auditScorer.js';
-import { cleanTextWithSpaces } from './brandExtractor.js';
+import { cleanTextWithSpaces, formatPhoneDisplay, trimToCompleteSentence } from './brandExtractor.js';
 import { pathToOutputFilePath } from './crawler.js';
 import { generateSiteStylesheet } from './designSystem.js';
 import { runWithConcurrency } from './fetcher.js';
@@ -56,6 +56,10 @@ interface ExtractedFaq {
   answer: string;
 }
 
+function stripLeadingStepNumber(text: string): string {
+  return text.replace(/^\s*0?\d+[.):\-\s]+\s*/, '').trim();
+}
+
 function extractReadablePageContext(html: string): {
   title: string;
   metaDescription: string;
@@ -72,88 +76,172 @@ function extractReadablePageContext(html: string): {
   const metaDescription = ($('meta[name="description"]').attr('content') || '').replace(/\s+/g, ' ').trim();
   const h1 = cleanTextWithSpaces($('h1').first().html() || $('h1').first().text());
 
-  const headings: string[] = [];
-  $('h1, h2, h3').each((_, el) => {
-    const t = cleanTextWithSpaces($(el).html() || $(el).text());
-    if (t && headings.length < 16) headings.push(t.slice(0, 140));
-  });
-
-  // Extract existing FAQs from <details> or Q&A heading patterns before removing chrome
+  // Extract existing FAQs from <details> before stripping chrome
   const faqs: ExtractedFaq[] = [];
   $('details').each((_, el) => {
     if (faqs.length >= 6) return;
-    const q = cleanTextWithSpaces($(el).find('summary').first().html() || '');
+    const rawQ = cleanTextWithSpaces($(el).find('summary').first().html() || '');
+    const q = stripLeadingStepNumber(rawQ);
     const clone = $(el).clone();
     clone.find('summary').remove();
     const a = cleanTextWithSpaces(clone.html() || '');
     if (q.length >= 10 && a.length >= 20) {
-      faqs.push({ question: q, answer: a.slice(0, 320) });
+      faqs.push({ question: q, answer: trimToCompleteSentence(a, 340) });
     }
   });
 
-  $('script, style, noscript, svg, iframe, nav, footer').remove();
+  // Remove site chrome INCLUDING <header> so subpages never inherit the site header tagline as hero subtitle!
+  $('script, style, noscript, svg, iframe, header, nav, footer').remove();
 
-  // Extract structured sections by H2/H3 blocks
+  const $root = $('main').first().length ? $('main').first() : $('body');
+
+  const headings: string[] = [];
+  $root.find('h1, h2, h3').each((_, el) => {
+    const t = stripLeadingStepNumber(cleanTextWithSpaces($(el).html() || $(el).text()));
+    if (t && headings.length < 20) headings.push(t.slice(0, 140));
+  });
+
+  // Deep section extractor: walks <section> containers to capture H2 + intro + nested H3 card grids + lists + FAQs
   const sections: ExtractedSection[] = [];
-  $('h2, h3').each((_, el) => {
-    if (sections.length >= 6) return;
-    const heading = cleanTextWithSpaces($(el).html() || $(el).text());
-    if (!heading || heading.length < 5 || heading.length > 110) return;
+  const seenSectionHeadings = new Set<string>();
 
-    const sectionParagraphs: string[] = [];
-    const sectionBullets: string[] = [];
-    let sibling = $(el).next();
-    let steps = 0;
-    while (sibling.length && steps < 8) {
-      const tag = sibling.prop('tagName')?.toLowerCase() || '';
-      if (tag === 'h1' || tag === 'h2') break;
-      if (tag === 'p') {
-        const t = cleanTextWithSpaces(sibling.html() || '');
-        if (t.length >= 25) sectionParagraphs.push(t.slice(0, 320));
-      } else if (tag === 'ul' || tag === 'ol') {
-        sibling.find('li').each((__, li) => {
-          const t = cleanTextWithSpaces($(li).html() || '');
-          if (t.length >= 8 && t.length <= 160 && sectionBullets.length < 5) {
-            sectionBullets.push(t);
-          }
-        });
-      }
-      sibling = sibling.next();
-      steps += 1;
+  $root.find('section').each((_, secEl) => {
+    if (sections.length >= 5) return;
+    const $sec = $(secEl);
+    const h2Text = stripLeadingStepNumber(cleanTextWithSpaces($sec.find('h2').first().html() || ''));
+    if (!h2Text || h2Text.length < 6 || h2Text.length > 110) return;
+    if (/^(services|other ways|one call gets|contact)$/i.test(h2Text.replace(/\.$/, ''))) return;
+    if (seenSectionHeadings.has(h2Text.toLowerCase())) return;
+
+    // Detect FAQ section with H3/dt question blocks
+    if (/faq|frequently asked/i.test(h2Text)) {
+      $sec.find('h3, dt').each((__, qEl) => {
+        if (faqs.length >= 6) return;
+        const q = stripLeadingStepNumber(cleanTextWithSpaces($(qEl).html() || ''));
+        const ans = cleanTextWithSpaces($(qEl).next('p, dd, div').html() || '');
+        if (q.length >= 10 && ans.length >= 20 && !faqs.some((f) => f.question.toLowerCase() === q.toLowerCase())) {
+          faqs.push({ question: q.endsWith('?') ? q : `${q}?`, answer: trimToCompleteSentence(ans, 340) });
+        }
+      });
+      return;
     }
 
-    if (heading.endsWith('?') && sectionParagraphs[0] && faqs.length < 6) {
-      faqs.push({ question: heading, answer: sectionParagraphs[0] });
-    } else if (sectionParagraphs.length > 0 || sectionBullets.length > 0) {
-      sections.push({ heading, paragraphs: sectionParagraphs, bullets: sectionBullets });
+    const secParagraphs: string[] = [];
+    const secBullets: string[] = [];
+
+    // Direct or introductory paragraphs inside the section (exclude paragraphs inside H3 cards)
+    $sec.find('p').each((__, pEl) => {
+      if (secParagraphs.length >= 2) return;
+      if ($(pEl).closest('li').find('h3').length > 0) return;
+      if ($(pEl).siblings('h3').length > 0 || $(pEl).parent().find('h3').length > 0) return;
+      const t = cleanTextWithSpaces($(pEl).html() || '');
+      if (t.length >= 30 && t.length <= 340 && !secParagraphs.includes(t)) {
+        secParagraphs.push(t);
+      }
+    });
+
+    // Capture nested H3 cards (e.g. "All keys lost: No spare at home? ...") as structured section bullets
+    $sec.find('h3').each((__, h3El) => {
+      if (secBullets.length >= 4) return;
+      const cardTitle = stripLeadingStepNumber(cleanTextWithSpaces($(h3El).html() || ''));
+      const cardDesc = cleanTextWithSpaces($(h3El).next('p').html() || $(h3El).parent().find('p').first().html() || '');
+      if (cardTitle && cardDesc && cardDesc !== cardTitle) {
+        const line = trimToCompleteSentence(`${cardTitle}: ${cardDesc}`, 240);
+        if (!secBullets.some((b) => b.toLowerCase() === line.toLowerCase())) {
+          secBullets.push(line);
+        }
+      } else if (cardTitle && cardTitle.length >= 5) {
+        if (!secBullets.some((b) => b.toLowerCase() === cardTitle.toLowerCase())) {
+          secBullets.push(cardTitle);
+        }
+      }
+    });
+
+    // Only capture explicit <li> items that don't wrap H3 cards we already extracted
+    if (secBullets.length < 3) {
+      $sec.find('li').each((__, liEl) => {
+        if (secBullets.length >= 5) return;
+        if ($(liEl).find('h3, h4').length > 0) return;
+        const t = stripLeadingStepNumber(cleanTextWithSpaces($(liEl).html() || ''));
+        const norm = t.toLowerCase();
+        if (
+          t.length >= 12 &&
+          t.length <= 200 &&
+          !secBullets.some((b) => b.toLowerCase().includes(norm.slice(0, 28)) || norm.includes(b.toLowerCase().slice(0, 28)))
+        ) {
+          secBullets.push(trimToCompleteSentence(t, 200));
+        }
+      });
+    }
+
+    if (secParagraphs.length > 0 || secBullets.length >= 2) {
+      seenSectionHeadings.add(h2Text.toLowerCase());
+      sections.push({
+        heading: h2Text.replace(/\.$/, ''),
+        paragraphs: secParagraphs,
+        bullets: secBullets,
+      });
     }
   });
+
+  // Fallback flat H2/H3 scan for pages without <section> wrappers
+  if (sections.length < 2) {
+    $root.find('h2, h3').each((_, el) => {
+      if (sections.length >= 4) return;
+      const heading = stripLeadingStepNumber(cleanTextWithSpaces($(el).html() || $(el).text()));
+      if (!heading || heading.length < 6 || heading.length > 110) return;
+      if (seenSectionHeadings.has(heading.toLowerCase())) return;
+
+      const sectionParagraphs: string[] = [];
+      const sectionBullets: string[] = [];
+      let sibling = $(el).next();
+      let steps = 0;
+      while (sibling.length && steps < 8) {
+        const tag = sibling.prop('tagName')?.toLowerCase() || '';
+        if (tag === 'h1' || tag === 'h2') break;
+        if (tag === 'p') {
+          const t = cleanTextWithSpaces(sibling.html() || '');
+          if (t.length >= 25) sectionParagraphs.push(trimToCompleteSentence(t, 320));
+        } else if (tag === 'ul' || tag === 'ol') {
+          sibling.find('li').each((__, li) => {
+            const t = stripLeadingStepNumber(cleanTextWithSpaces($(li).html() || ''));
+            if (t.length >= 8 && t.length <= 180 && sectionBullets.length < 5) {
+              sectionBullets.push(trimToCompleteSentence(t, 180));
+            }
+          });
+        }
+        sibling = sibling.next();
+        steps += 1;
+      }
+
+      if (heading.endsWith('?') && sectionParagraphs[0] && faqs.length < 6) {
+        faqs.push({ question: heading, answer: sectionParagraphs[0] });
+      } else if (sectionParagraphs.length > 0 || sectionBullets.length > 0) {
+        seenSectionHeadings.add(heading.toLowerCase());
+        sections.push({ heading: heading.replace(/\.$/, ''), paragraphs: sectionParagraphs, bullets: sectionBullets });
+      }
+    });
+  }
 
   const paragraphs: string[] = [];
-  $('p').each((_, el) => {
+  $root.find('p').each((_, el) => {
     const t = cleanTextWithSpaces($(el).html() || '');
-    if (t.length >= 28 && !paragraphs.includes(t) && paragraphs.length < 16) {
-      paragraphs.push(t.slice(0, 420));
+    if (t.length >= 32 && !paragraphs.includes(t) && paragraphs.length < 16) {
+      paragraphs.push(trimToCompleteSentence(t, 420));
     }
   });
 
   const lists: string[] = [];
-  $('li').each((_, el) => {
-    const t = cleanTextWithSpaces($(el).html() || '');
-    if (t.length >= 10 && t.length <= 150 && !lists.includes(t) && lists.length < 18) {
+  $root.find('li').each((_, el) => {
+    if ($(el).find('h3, h4').length > 0) return;
+    const t = stripLeadingStepNumber(cleanTextWithSpaces($(el).html() || ''));
+    if (t.length >= 8 && t.length <= 160 && !lists.includes(t) && lists.length < 18) {
       lists.push(t);
     }
   });
 
-  const plainExcerpt = cleanTextWithSpaces($('body').html() || '').slice(0, 4500);
+  const plainExcerpt = cleanTextWithSpaces($root.html() || '').slice(0, 4500);
   return { title, metaDescription, h1, headings, paragraphs, lists, sections, faqs, plainExcerpt };
-}
-
-function truncateWords(text: string, maxChars: number): string {
-  const clean = text.replace(/\s+/g, ' ').trim();
-  if (clean.length <= maxChars) return clean;
-  const cut = clean.slice(0, maxChars).replace(/\s+\S*$/, '').trim();
-  return cut.length >= Math.floor(maxChars * 0.5) ? `${cut.replace(/[.,;:\-–—]+$/, '')}.` : clean.slice(0, maxChars).trim();
 }
 
 const TRAILING_STOP_WORDS = new Set(['of', 'the', 'a', 'an', 'to', 'for', 'in', 'on', 'at', 'with', 'your', 'our', 'my', 'and', 'or']);
@@ -208,13 +296,14 @@ function pickPrimarySchemaType(brand: BrandProfile, path: string): UpgradedPageB
   return 'Article';
 }
 
-function toQuestionHeading(raw: string, fallback: string): string {
-  const clean = raw.replace(/\s+/g, ' ').trim();
+/** Preserve natural human section headings without wrapping sentences in awkward "How does ... work?" */
+function cleanSectionHeading(raw: string, fallback: string): string {
+  const clean = stripLeadingStepNumber(raw).replace(/\s+/g, ' ').replace(/\.$/, '').trim();
   if (!clean) return fallback;
-  if (clean.endsWith('?') || /^(what|why|how|who|when|which|can|does|do|is|are|should|where)\b/i.test(clean)) {
-    return clean.endsWith('?') ? clean : `${clean}?`;
+  if (/^(what|why|how|who|when|which|can|does|do|is|are|should|where)\b/i.test(clean) && !clean.endsWith('?')) {
+    return `${clean}?`;
   }
-  return `How does ${clean.charAt(0).toLowerCase()}${clean.slice(1)} work?`;
+  return clean;
 }
 
 function parseRealMetricCard(proofText: string): { value: string; label: string; context: string } | null {
@@ -225,7 +314,7 @@ function parseRealMetricCard(proofText: string): { value: string; label: string;
   return {
     value: val,
     label: rest.split(/[.!?]/)[0]?.slice(0, 38) || 'Verified Standard',
-    context: proofText.slice(0, 96),
+    context: trimToCompleteSentence(proofText, 110),
   };
 }
 
@@ -234,7 +323,7 @@ function buildRichStructuredBlueprint(params: {
   filePath: string;
   brand: BrandProfile;
   rawHtml: string;
-  navPages: { label: string; path: string }[];
+  navPages: { label: string; path: string; summary?: string }[];
 }): UpgradedPageBlueprint {
   const { path, filePath, brand, rawHtml, navPages } = params;
   const ctx = extractReadablePageContext(rawHtml);
@@ -242,12 +331,11 @@ function buildRichStructuredBlueprint(params: {
   const topicLabel = path === '/' ? brand.brandName : navLabel;
 
   const isLocal = brand.businessType === 'local_service';
+  const formattedPhone = brand.contactPhone ? formatPhoneDisplay(brand.contactPhone) : '';
   const phoneHref = brand.contactPhone ? `tel:${brand.contactPhone.replace(/[^+\d]/g, '')}` : '';
-  const nextPagePath = navPages.find((n) => n.path !== path)?.path || '#faq';
 
-  // Customer-first CTAs — NEVER robotic SEO jargon like "See Direct Summary"
-  const primaryCtaLabel = brand.contactPhone
-    ? `Call ${brand.contactPhone}`
+  const primaryCtaLabel = formattedPhone
+    ? `Call ${formattedPhone}`
     : brand.contactEmail
       ? 'Request a Free Quote'
       : isLocal
@@ -255,32 +343,33 @@ function buildRichStructuredBlueprint(params: {
         : `Explore ${topicLabel}`;
   const primaryCtaHref = phoneHref || (brand.contactEmail ? `mailto:${brand.contactEmail}` : '#overview');
 
-  const secondaryCtaLabel =
-    navPages.length > 1
-      ? `View ${navPages.find((n) => n.path !== path)?.label || 'Services'}`
-      : 'Common Questions';
-  const secondaryCtaHref = nextPagePath;
+  // Homepage secondary CTA points cleanly to #services; subpages point to #overview (never random alphabetical page or "View Home")
+  const secondaryCtaLabel = path === '/' ? 'Explore Services' : 'See How It Works';
+  const secondaryCtaHref = path === '/' ? '#services' : '#overview';
 
   // Build real content-grounded sections from the actual scraped site!
   const realSections: UpgradedPageBlueprint['sections'] = [];
   for (const s of ctx.sections.slice(0, 3)) {
-    const qHead = toQuestionHeading(s.heading, `How does ${topicLabel} help you?`);
-    const intro = s.paragraphs[0] || ctx.paragraphs[realSections.length + 1] || brand.summary;
+    const cleanHead = cleanSectionHeading(s.heading, `How ${brand.brandName} handles ${topicLabel.toLowerCase()}`);
     const bullets =
       s.bullets.length >= 2
         ? s.bullets.slice(0, 4)
-        : ctx.lists.slice(realSections.length * 3, realSections.length * 3 + 3);
+        : ctx.lists.filter((l) => l.length >= 22).slice(realSections.length * 3, realSections.length * 3 + 3);
+    const intro = s.paragraphs[0] || (bullets.length >= 2 ? '' : brand.summary);
+    const fallbackSubject = path === '/' ? brand.industry.toLowerCase() : `${topicLabel.toLowerCase()} service`;
 
     realSections.push({
-      questionHeading: qHead,
+      questionHeading: cleanHead,
       introParagraph: intro,
       bullets:
         bullets.length >= 2
           ? bullets
           : [
-              `Dedicated ${topicLabel} service tailored to your needs.`,
-              'Clear upfront communication before any work starts.',
-              `Direct support from the ${brand.brandName} team.`,
+              `Dedicated ${fallbackSubject} tailored to your situation.`,
+              'Clear upfront communication before any work begins.',
+              formattedPhone
+                ? `Direct phone support from ${brand.brandName} on ${formattedPhone}.`
+                : `Direct support from the ${brand.brandName} team.`,
             ],
       calloutStat: brand.proofPoints[realSections.length] || undefined,
     });
@@ -296,8 +385,8 @@ function buildRichStructuredBlueprint(params: {
               ctx.paragraphs[1] ||
               `${brand.brandName} delivers reliable ${brand.industry.toLowerCase()} with clear pricing, experienced specialists, and fast turnaround.`,
             bullets:
-              ctx.lists.slice(0, 3).length >= 2
-                ? ctx.lists.slice(0, 3)
+              ctx.lists.filter((l) => l.length >= 22).slice(0, 3).length >= 2
+                ? ctx.lists.filter((l) => l.length >= 22).slice(0, 3)
                 : [
                     'Fast initial assessment with clear next steps.',
                     'Transparent pricing with no unexpected add-ons.',
@@ -311,13 +400,13 @@ function buildRichStructuredBlueprint(params: {
               ctx.paragraphs[2] ||
               `Choosing an experienced specialist saves time, avoids costly mistakes, and gives you peace of mind.`,
             bullets:
-              ctx.lists.slice(3, 6).length >= 2
-                ? ctx.lists.slice(3, 6)
+              ctx.lists.filter((l) => l.length >= 22).slice(3, 6).length >= 2
+                ? ctx.lists.filter((l) => l.length >= 22).slice(3, 6)
                 : [
                     `Experienced ${brand.industry.toLowerCase()} specialists focused on reliable outcomes.`,
                     'Prompt response times and respectful customer care.',
-                    brand.contactPhone
-                      ? `Speak directly with our team on ${brand.contactPhone}.`
+                    formattedPhone
+                      ? `Speak directly with our team on ${formattedPhone}.`
                       : `Clear answers to every question before you commit.`,
                   ],
             calloutStat: brand.proofPoints[1] || undefined,
@@ -337,39 +426,39 @@ function buildRichStructuredBlueprint(params: {
       : [
           ...(realMetrics[0] ? [realMetrics[0]] : []),
           {
-            value: isLocal ? 'Direct Local' : 'Clear Scope',
-            label: isLocal ? 'Dedicated Mobile Specialist' : 'Transparent Process',
-            context: truncateWords(brand.summary, 88),
+            value: isLocal ? 'Mobile Service' : 'Clear Scope',
+            label: isLocal ? 'Direct to Your Location' : 'Transparent Process',
+            context: trimToCompleteSentence(brand.summary, 155),
           },
           {
-            value: brand.contactPhone ? 'Fast Response' : 'Upfront Info',
-            label: brand.contactPhone ? `Call ${brand.contactPhone}` : 'No Guesswork',
-            context: `Speak directly with ${brand.brandName} for honest guidance.`,
+            value: formattedPhone ? 'Direct Line' : 'Upfront Info',
+            label: formattedPhone ? `Call ${formattedPhone}` : 'No Guesswork',
+            context: `Speak directly with ${brand.brandName} for honest assessment and availability.`,
           },
           {
-            value: 'Verified Care',
-            label: 'Customer-First Service',
-            context: 'Straightforward options tailored to your exact situation.',
+            value: 'Clear Pricing',
+            label: 'Customer-First Approach',
+            context: 'Straightforward options confirmed clearly before any work starts.',
           },
         ].slice(0, 3);
 
   const realQuote = brand.testimonials[0];
 
+  const subNavPages = navPages.filter((n) => n.path !== '/' && !/privacy|terms|cookie/i.test(n.path));
   const serviceRows: string[][] =
-    navPages.length >= 3
-      ? navPages
-          .filter((n) => n.path !== '/')
-          .slice(0, 4)
-          .map((n) => [
-            n.label,
-            `Dedicated ${n.label.toLowerCase()} by ${brand.brandName}`,
-            brand.contactPhone ? `Call ${brand.contactPhone}` : 'Request quote',
-          ])
+    subNavPages.length >= 2
+      ? subNavPages.slice(0, 5).map((n) => [
+          n.label,
+          n.summary && n.summary.length >= 24
+            ? trimToCompleteSentence(n.summary, 155)
+            : `Dedicated ${n.label.toLowerCase()} support from ${brand.brandName}.`,
+          formattedPhone ? `Call ${formattedPhone}` : 'Request quote',
+        ])
       : [
-          ['Response & Scheduling', `Prompt direct help from ${brand.brandName}`, 'Confirm availability upfront'],
-          ['Pricing Clarity', 'Clear upfront quote before starting', 'Avoid hidden callout charges'],
-          ['Specialist Expertise', `Focused on ${brand.industry}`, 'Experienced hands-on team'],
-          ['Customer Support', brand.contactPhone || brand.contactEmail || 'Direct team contact', 'Speak to a real specialist'],
+          ['Response & Scheduling', `Prompt direct help from ${brand.brandName}.`, 'Confirm availability upfront'],
+          ['Pricing Clarity', 'Clear upfront quote before starting any work.', 'Avoid hidden callout charges'],
+          ['Specialist Expertise', `Focused on ${brand.industry}.`, 'Experienced hands-on team'],
+          ['Customer Support', formattedPhone || brand.contactEmail || 'Direct team contact', 'Speak to a real specialist'],
         ];
 
   const mergedFaqs: ExtractedFaq[] = [
@@ -385,14 +474,14 @@ function buildRichStructuredBlueprint(params: {
               path === '/'
                 ? `How quickly can ${brand.brandName} respond?`
                 : `How quickly can I get help with ${navLabel.toLowerCase()}?`,
-            answer: brand.contactPhone
-              ? `Call us directly on ${brand.contactPhone} for immediate availability and a clear upfront quote.`
+            answer: formattedPhone
+              ? `Call us directly on ${formattedPhone} for immediate availability and a clear upfront quote.`
               : `Contact ${brand.brandName} directly to confirm availability and receive a clear timeline for your request.`,
           },
           {
             question: `How do I request a quote from ${brand.brandName}?`,
-            answer: brand.contactPhone
-              ? `Call ${brand.contactPhone}${brand.contactEmail ? ` or email ${brand.contactEmail}` : ''} with your details for an upfront estimate.`
+            answer: formattedPhone
+              ? `Call ${formattedPhone}${brand.contactEmail ? ` or email ${brand.contactEmail}` : ''} with your details for an upfront estimate.`
               : brand.contactEmail
                 ? `Email ${brand.contactEmail} with your requirements and we will reply promptly.`
                 : `Reach out through our contact options with your details for a clear, no-obligation quote.`,
@@ -405,9 +494,9 @@ function buildRichStructuredBlueprint(params: {
     ctx.lists.slice(0, 3).length >= 2
       ? ctx.lists.slice(0, 3)
       : [
-          truncateWords(ctx.paragraphs[0]?.split(/[.!?]/)[0]?.trim() || brand.summary, 95),
-          brand.contactPhone
-            ? `Direct phone assistance on ${brand.contactPhone}`
+          trimToCompleteSentence(ctx.paragraphs[0] || brand.summary, 105),
+          formattedPhone
+            ? `Direct phone assistance on ${formattedPhone}`
             : `Dedicated ${brand.industry.toLowerCase()} expertise`,
           'Clear upfront communication with zero surprise fees',
         ];
@@ -417,6 +506,16 @@ function buildRichStructuredBlueprint(params: {
       ? `${ctx.paragraphs[0]} ${ctx.paragraphs[1] || ''}`
       : `${brand.brandName} provides dependable ${brand.industry.toLowerCase()} tailored to your needs. ${brand.summary}`;
 
+  const cleanIndustry =
+    !/^(service business|digital business|local specialist services)$/i.test(brand.industry.trim()) &&
+    brand.industry.length <= 42
+      ? brand.industry
+      : 'Mobile Specialist Service';
+  const heroEyebrow = path === '/' ? cleanIndustry : `${navLabel} · ${brand.brandName}`;
+
+  const rawHeroSub = ctx.paragraphs[0] || ctx.metaDescription || brand.summary;
+  const heroSubtitle = trimToCompleteSentence(rawHeroSub, 195);
+
   return {
     path,
     filePath,
@@ -424,8 +523,8 @@ function buildRichStructuredBlueprint(params: {
     title: clampSeoTitle(ctx.title || `${topicLabel} — ${brand.brandName}`, brand.brandName),
     metaDescription: clampMetaDescription(ctx.metaDescription || brand.summary, brand.brandName, brand.summary),
     h1: ctx.h1 || `${topicLabel} by ${brand.brandName}`,
-    heroEyebrow: brand.industry.length <= 36 ? brand.industry : 'Trusted Local Specialists',
-    heroSubtitle: truncateWords(ctx.paragraphs[0] || brand.summary, 165),
+    heroEyebrow,
+    heroSubtitle,
     primaryCtaLabel,
     primaryCtaHref,
     secondaryCtaLabel,
@@ -439,11 +538,11 @@ function buildRichStructuredBlueprint(params: {
     sections: realSections,
     comparisonTable: {
       heading:
-        navPages.length >= 3
+        subNavPages.length >= 2
           ? 'Which service fits your situation?'
           : `What can you expect from ${brand.brandName}?`,
-      caption: `Overview of core services and support standards from ${brand.brandName}.`,
-      columns: navPages.length >= 3 ? ['Service', 'How We Help', 'Next Step'] : ['Area', brand.brandName, 'What to Check'],
+      caption: `Overview of core services and direct support options from ${brand.brandName}.`,
+      columns: subNavPages.length >= 2 ? ['Service', 'How We Help', 'Next Step'] : ['Area', brand.brandName, 'What to Check'],
       rows: serviceRows,
     },
     proofMetrics,
@@ -454,21 +553,10 @@ function buildRichStructuredBlueprint(params: {
           role: realQuote.role,
         }
       : { text: '', author: '', role: '' },
-    citations: [
-      {
-        label: 'Citizens Advice — Consumer Rights for Services',
-        url: 'https://www.citizensadvice.org.uk/consumer/',
-        note: 'Independent guidance on transparent service quotes and consumer protections.',
-      },
-      {
-        label: 'Schema.org Structured Business Information',
-        url: 'https://schema.org/LocalBusiness',
-        note: 'Open standard for verified business contact, service, and FAQ data.',
-      },
-    ],
+    citations: [],
     faqs: mergedFaqs,
     schemaPrimaryType: pickPrimarySchemaType(brand, path),
-    heroImageAlt: `${brand.brandName} — ${navLabel} service overview`,
+    heroImageAlt: `${brand.brandName} — ${cleanIndustry} coverage overview`,
   };
 }
 
@@ -477,7 +565,7 @@ async function generatePageBlueprintWithAi(params: {
   filePath: string;
   brand: BrandProfile;
   rawHtml: string;
-  navPages: { label: string; path: string }[];
+  navPages: { label: string; path: string; summary?: string }[];
   geminiApiKey?: string;
 }): Promise<UpgradedPageBlueprint> {
   const fallback = buildRichStructuredBlueprint(params);
@@ -593,10 +681,10 @@ Return ONLY valid JSON matching this exact schema:
     const validSections =
       Array.isArray(parsed.sections) && parsed.sections.length >= 2
         ? parsed.sections.slice(0, 3).map((s, idx) => ({
-            questionHeading:
-              s?.questionHeading && /\?$|^(what|why|how|who|when|which|can|does|is|are)\b/i.test(s.questionHeading)
-                ? s.questionHeading
-                : toQuestionHeading(s?.questionHeading || '', fallback.sections[idx % fallback.sections.length].questionHeading),
+            questionHeading: cleanSectionHeading(
+              s?.questionHeading || '',
+              fallback.sections[idx % fallback.sections.length].questionHeading
+            ),
             introParagraph: s?.introParagraph || fallback.sections[idx % fallback.sections.length].introParagraph,
             bullets:
               Array.isArray(s?.bullets) && s.bullets.length >= 2
@@ -840,10 +928,13 @@ export async function runFullWebsiteUpgrade(params: {
     const filePath = pathToOutputFilePath(p.path);
     const $ = cheerio.load(p.html);
     const rawTitle = cleanTextWithSpaces($('title').first().html() || $('title').first().text());
+    const metaDesc = ($('meta[name="description"]').attr('content') || '').replace(/\s+/g, ' ').trim();
+    const firstMainP = cleanTextWithSpaces($('main p').first().html() || '');
     return {
       path: p.path,
       filePath,
       label: deriveCleanNavLabel(p.path, rawTitle, brandProfile.brandName),
+      summary: metaDesc || firstMainP || '',
     };
   });
 
@@ -860,7 +951,7 @@ export async function runFullWebsiteUpgrade(params: {
       filePath,
       brand: brandProfile,
       rawHtml: page.html,
-      navPages: navMeta.map((n) => ({ label: n.label, path: n.path })),
+      navPages: navMeta.map((n) => ({ label: n.label, path: n.path, summary: n.summary })),
       geminiApiKey,
     });
     builtCount += 1;
@@ -884,7 +975,7 @@ export async function runFullWebsiteUpgrade(params: {
       brand: brandProfile,
       blueprint: bp,
       navPages: finalNavPages,
-      heroAssetLocalPath,
+      heroAssetLocalPath: bp.path === '/' ? heroAssetLocalPath : null,
       logoAssetLocalPath,
       updatedDateIso,
     });

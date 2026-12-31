@@ -6,7 +6,11 @@ import {
   cleanTextWithSpaces,
   createBrandFallbackSvg,
   extractBrandAndAssets,
+  extractCleanHttpUrl,
+  formatPhoneDisplay,
   idealForegroundFor,
+  inferBrandNameFromSite,
+  trimToCompleteSentence,
 } from '../brandExtractor.js';
 import { deriveCleanNavLabel } from '../siteUpgrader.js';
 import { applyPlaceholderReplacements, extractPlaceholders } from '../refiner.js';
@@ -33,10 +37,30 @@ describe('Upload Parser, Brand Extractor, Nav Labels, Refiner & ZIP Packager', (
     expect(parsed.robotsTxt).toContain('User-agent: *');
   });
 
-  it('preserves spaces across <br> and inline elements and produces clean word-boundary nav labels', () => {
+  it('preserves spaces across <br> and inline spans, formats UK phones, trims cleanly, and extracts clean social URLs', () => {
     expect(cleanTextWithSpaces('Car key trouble?<br><span>Let’s sort it.</span>')).toBe(
       'Car key trouble? Let’s sort it.'
     );
+    expect(cleanTextWithSpaces('Lost your<span>car keys?</span>')).toBe('Lost your car keys?');
+    expect(cleanTextWithSpaces('Car key replacement<span>in London.</span>')).toBe(
+      'Car key replacement in London.'
+    );
+    expect(
+      extractCleanHttpUrl('Instagram https://www.instagram.com/thecarlocksmith_com/ Car Locksmith (@thecarlocksmith_com)')
+    ).toBe('https://www.instagram.com/thecarlocksmith_com');
+    expect(formatPhoneDisplay('+447821844369')).toBe('07821 844369');
+    expect(
+      inferBrandNameFromSite({
+        domain: 'thecarlocksmith.com',
+        title: 'Auto Locksmith London | The Car Locksmith',
+      })
+    ).toBe('The Car Locksmith');
+    expect(
+      trimToCompleteSentence(
+        'Need a new or spare car key? The Car Locksmith cuts and programmes replacement keys across London, including when all keys are lost.',
+        118
+      )
+    ).not.toMatch(/including\.$/i);
     expect(deriveCleanNavLabel('/car-key-programming-london', 'Car Key Programming London')).toBe(
       'Key Programming'
     );
@@ -50,33 +74,34 @@ describe('Upload Parser, Brand Extractor, Nav Labels, Refiner & ZIP Packager', (
     expect(idealForegroundFor('#1e3a5f')).toBe('#ffffff');
   });
 
-  it('extracts vibrant brand accent, UK phone, email, and social sameAs URLs from HTML', async () => {
+  it('extracts domain-matched brandName, industry, vibrant accent, UK phone, email, and social sameAs URLs from HTML', async () => {
     const html = `<!doctype html>
       <html>
         <head>
-          <title>The Car Locksmith | Auto Locksmith London</title>
-          <style>.cta { background: #f59e0b; color: #111827; } header { background: #0f172a; }</style>
+          <title>Auto Locksmith London | The Car Locksmith</title>
+          <style>.cta { background: #f59e0b; color: #111827; } header { background: #151713; }</style>
         </head>
         <body>
-          <header><img src="/logo.png" alt="The Car Locksmith logo" /></header>
+          <header><img src="/logo.png" alt="The Car Locksmith" /></header>
           <h1>Car key trouble?<br>Let’s sort it.</h1>
-          <a href="tel:07700900412">Call 07700 900412</a>
+          <a href="tel:+447821844369">Call 07821 844369</a>
           <a href="https://www.linkedin.com/company/carlocksmith">LinkedIn</a>
-          <a href="mailto:help@carlocksmith.example">Email</a>
+          <a href="mailto:help@thecarlocksmith.com">Email</a>
         </body>
       </html>`;
 
     const { brandProfile, images } = await extractBrandAndAssets({
-      origin: 'https://carlocksmith.example',
-      domain: 'carlocksmith.example',
+      origin: 'https://thecarlocksmith.com',
+      domain: 'thecarlocksmith.com',
       homepageHtml: html,
       fetchExternalCss: false,
     });
 
     expect(brandProfile.brandName).toBe('The Car Locksmith');
+    expect(brandProfile.industry).toBe('Auto Locksmith London');
     expect(brandProfile.accentColor).toBe('#f59e0b');
-    expect(brandProfile.contactPhone).toBe('07700900412');
-    expect(brandProfile.contactEmail).toBe('help@carlocksmith.example');
+    expect(brandProfile.contactPhone).toBe('+447821844369');
+    expect(brandProfile.contactEmail).toBe('help@thecarlocksmith.com');
     expect(brandProfile.tagline).toBe('Car key trouble? Let’s sort it.');
     expect(brandProfile.sameAsUrls).toContain('https://www.linkedin.com/company/carlocksmith');
     expect(images.some((i) => i.role === 'logo')).toBe(true);

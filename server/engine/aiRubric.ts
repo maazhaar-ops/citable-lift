@@ -1,11 +1,12 @@
 import type { AiRubricSummary, CrawledPageSummary, RootInfrastructureReport } from '../../shared/types.js';
 import { extractJsonFromText, GEMINI_MODEL, getGeminiClient } from '../lib/gemini.js';
+import { inferBrandNameFromSite } from './brandExtractor.js';
 
 export function fallbackRubric(domain: string, homepage: CrawledPageSummary): AiRubricSummary {
-  const guessedBrand =
-    homepage.title.split(/[|\-–—:]/)[0]?.trim() ||
-    domain.replace(/^www\./, '').split('.')[0] ||
-    domain;
+  const guessedBrand = inferBrandNameFromSite({
+    domain,
+    title: homepage.title,
+  });
 
   return {
     available: false,

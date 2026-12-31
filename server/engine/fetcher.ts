@@ -157,7 +157,7 @@ export async function safeFetchImageBinary(
   options?: { timeoutMs?: number; maxBytes?: number }
 ): Promise<SafeBinaryResult> {
   const timeoutMs = options?.timeoutMs ?? 7000;
-  const maxBytes = options?.maxBytes ?? 2_000_000;
+  const maxBytes = options?.maxBytes ?? 3_000_000;
 
   try {
     const { response, finalUrl } = await fetchWithSafeRedirects(rawUrl, {

@@ -16,7 +16,11 @@ import type {
   UpgradeProject,
 } from '../shared/types.js';
 import { auditInMemoryStaticSite } from './engine/auditScorer.js';
-import { createBrandFallbackSvg, extractBrandAndAssets } from './engine/brandExtractor.js';
+import {
+  createBrandFallbackSvg,
+  extractBrandAndAssets,
+  extractCleanHttpUrl,
+} from './engine/brandExtractor.js';
 import {
   crawlWebsiteForUpgrade,
   pathToSlug,
@@ -510,9 +514,18 @@ app.post('/api/projects/:id/upgrade', requireAuth, async (req: AuthedRequest, re
   const sse = wantsSse ? startSse(res) : null;
 
   try {
+    const cleanSameAs = Array.from(
+      new Set(
+        (parsed.data.brandProfile.sameAsUrls || [])
+          .map((u) => extractCleanHttpUrl(u))
+          .filter((u): u is string => Boolean(u))
+      )
+    );
+
     const mergedBrand: BrandProfile = {
       ...project.brandProfile,
       ...parsed.data.brandProfile,
+      sameAsUrls: cleanSameAs,
       backgroundColor: parsed.data.brandProfile.backgroundColor || project.brandProfile.backgroundColor || '#faf8f5',
       textColor: parsed.data.brandProfile.textColor || project.brandProfile.textColor || '#1c1917',
       logoAssetPath: parsed.data.brandProfile.logoAssetPath ?? project.brandProfile.logoAssetPath ?? null,

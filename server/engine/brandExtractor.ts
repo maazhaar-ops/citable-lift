@@ -30,9 +30,152 @@ export function cleanTextWithSpaces(htmlFragment: string): string {
   if (!htmlFragment) return '';
   const spaced = htmlFragment
     .replace(/<br\s*\/?>/gi, ' ')
-    .replace(/<\/(p|div|li|h[1-6]|span|strong|em|a|td|th|dt|dd|section|article|header)>/gi, '</$1> ');
+    .replace(/([A-Za-z0-9?!.,;:])(<(?:span|strong|em|b|i|mark|a|small|div|p|h[1-6])\b[^>]*>)/gi, '$1 $2')
+    .replace(/<\/(p|div|li|h[1-6]|span|strong|em|b|i|mark|a|td|th|dt|dd|section|article|header)>/gi, '</$1> ');
   const $ = cheerio.load(`<div>${spaced}</div>`);
-  return $('div').text().replace(/\s+/g, ' ').trim();
+  return $('div')
+    .text()
+    .replace(/\s+/g, ' ')
+    .replace(/\s+([.,!?;:])/g, '$1')
+    .replace(/([?!])([A-Za-z])/g, '$1 $2')
+    .trim();
+}
+
+export function extractCleanHttpUrl(rawInput: string): string | null {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return null;
+  const embedded = trimmed.match(/https?:\/\/[^\s<>"')]+/i);
+  const candidate = embedded ? embedded[0] : /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (!parsed.hostname || !parsed.hostname.includes('.') || /\s/.test(parsed.hostname)) return null;
+    return parsed.toString().replace(/\/+$/, '');
+  } catch {
+    return null;
+  }
+}
+
+export function inferBrandNameFromSite(params: {
+  domain: string;
+  title?: string;
+  ogSiteName?: string;
+  logoAlt?: string;
+  aiInferredBrandName?: string;
+}): string {
+  const og = (params.ogSiteName || '').replace(/\s+/g, ' ').trim();
+  if (og.length >= 2 && og.length <= 60) {
+    return og;
+  }
+
+  const domainHost = params.domain.replace(/^www\./i, '').toLowerCase();
+  const domainLabel = domainHost.split('.')[0] || domainHost;
+  const domainStem = domainLabel.replace(/[^a-z0-9]/g, '');
+
+  const rawTitle = (params.title || '').replace(/\s+/g, ' ').trim();
+  const segments = rawTitle
+    .split(/[|\-–—:]/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2 && s.length <= 60);
+
+  // Best signal: a <title> segment whose letters match the domain stem (e.g. "The Car Locksmith" <-> "thecarlocksmith")
+  if (domainStem.length >= 4 && segments.length > 0) {
+    const exactMatch = segments.find((seg) => seg.toLowerCase().replace(/[^a-z0-9]/g, '') === domainStem);
+    if (exactMatch) return exactMatch;
+
+    const strongMatch = segments.find((seg) => {
+      const segNorm = seg.toLowerCase().replace(/[^a-z0-9]/g, '');
+      return segNorm.length >= 4 && (domainStem.includes(segNorm) || segNorm.includes(domainStem));
+    });
+    if (strongMatch) return strongMatch;
+  }
+
+  // Second signal: clean header logo alt text (e.g. "The Car Locksmith" or "The Car Locksmith logo")
+  const cleanedLogoAlt = (params.logoAlt || '')
+    .replace(/\s+/g, ' ')
+    .replace(/\b(logo|emblem|icon|brand|mark|image|header)\b$/i, '')
+    .trim();
+  if (
+    cleanedLogoAlt.length >= 2 &&
+    cleanedLogoAlt.length <= 50 &&
+    !/^(logo|home|brand|icon|site logo|company logo)$/i.test(cleanedLogoAlt)
+  ) {
+    return cleanedLogoAlt;
+  }
+
+  const aiName = (params.aiInferredBrandName || '').replace(/\s+/g, ' ').trim();
+  if (aiName.length >= 2 && aiName.length <= 60) {
+    return aiName;
+  }
+
+  if (segments[0]) return segments[0];
+
+  return domainLabel
+    .replace(/[-_]+/g, ' ')
+    .replace(/\b\w/g, (c) => c.toUpperCase())
+    .trim() || params.domain;
+}
+
+const DANGLING_END_WORDS = new Set([
+  'including', 'with', 'for', 'and', 'or', 'the', 'a', 'an', 'to', 'in', 'of', 'on',
+  'at', 'from', 'by', 'as', 'into', 'onto', 'over', 'about', 'through', 'during',
+  'before', 'after', 'such', 'like', 'call', 'visit', 'your', 'our', 'their', 'its',
+  'that', 'which', 'who', 'where', 'when', 'while', 'because', 'if', 'whether',
+]);
+
+export function trimToCompleteSentence(text: string, maxChars: number): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  if (clean.length <= maxChars) return clean;
+
+  const slice = clean.slice(0, maxChars);
+  // Prefer ending on the last complete sentence boundary if it preserves at least half the budget
+  const lastSentenceEnd = Math.max(
+    slice.lastIndexOf('. '),
+    slice.lastIndexOf('! '),
+    slice.lastIndexOf('? '),
+    /[.!?]$/.test(slice) ? slice.length - 1 : -1
+  );
+  if (lastSentenceEnd >= Math.floor(maxChars * 0.45)) {
+    return slice.slice(0, lastSentenceEnd + 1).trim();
+  }
+
+  // Otherwise cut on a word boundary and strip trailing dangling prepositions/conjunctions
+  const wordCut = slice.replace(/\s+\S*$/, '').trim();
+  const words = wordCut.split(/\s+/).filter(Boolean);
+  while (words.length > 3) {
+    const last = words[words.length - 1].replace(/[.,;:\-–—]+$/, '').toLowerCase();
+    if (!DANGLING_END_WORDS.has(last)) break;
+    words.pop();
+  }
+  const result = words.join(' ').replace(/[,;:\-–—]+$/, '').trim();
+  if (!result) return slice.trim();
+  return /[.!?]$/.test(result) ? result : `${result}.`;
+}
+
+export function formatPhoneDisplay(rawPhone: string): string {
+  const digits = rawPhone.replace(/[^\d+]/g, '');
+  // Format UK mobile numbers (+447xxxxxxxxx or 07xxxxxxxxx) cleanly: 07821 844369
+  if (/^\+447\d{9}$/.test(digits)) {
+    const local = `0${digits.slice(3)}`;
+    return `${local.slice(0, 5)} ${local.slice(5)}`;
+  }
+  if (/^07\d{9}$/.test(digits)) {
+    return `${digits.slice(0, 5)} ${digits.slice(5)}`;
+  }
+  // Format UK London 020 numbers
+  if (/^\+4420\d{8}$/.test(digits)) {
+    return `020 ${digits.slice(5, 9)} ${digits.slice(9)}`;
+  }
+  if (/^020\d{8}$/.test(digits)) {
+    return `020 ${digits.slice(3, 7)} ${digits.slice(7)}`;
+  }
+  // Format US 10-digit numbers
+  if (/^\+?1?\d{10}$/.test(digits)) {
+    const d = digits.slice(-10);
+    return `(${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6)}`;
+  }
+  return rawPhone.trim();
 }
 
 function expandHex(hex: string): string {
@@ -306,15 +449,15 @@ export async function extractBrandAndAssets(params: {
   const ogSiteName = $('meta[property="og:site_name"]').attr('content')?.trim() || '';
   const h1Text = cleanTextWithSpaces($('h1').first().html() || $('h1').first().text());
   const metaDesc = ($('meta[name="description"]').attr('content') || '').replace(/\s+/g, ' ').trim();
+  const logoImg = $('header img, nav img, img[class*="logo" i], img[alt*="logo" i]').first();
 
-  const fallbackBrand =
-    ogSiteName ||
-    params.inferredBrandName ||
-    titleRaw.split(/[|\-–—:]/)[0]?.trim() ||
-    domain.replace(/^www\./, '').split('.')[0] ||
-    domain;
-
-  const brandName = fallbackBrand.slice(0, 80);
+  const brandName = inferBrandNameFromSite({
+    domain,
+    title: titleRaw,
+    ogSiteName,
+    logoAlt: logoImg.attr('alt') || '',
+    aiInferredBrandName: params.inferredBrandName,
+  }).slice(0, 80);
 
   const sameAsSet = new Set<string>();
   $('a[href]').each((_, el) => {
@@ -420,7 +563,6 @@ export async function extractBrandAndAssets(params: {
     }
   };
 
-  const logoImg = $('header img, nav img, img[class*="logo" i], img[alt*="logo" i]').first();
   if (logoImg.length) {
     registerCandidate(
       logoImg.attr('src') || logoImg.attr('data-src') || '',
@@ -431,27 +573,26 @@ export async function extractBrandAndAssets(params: {
     );
   }
 
-  const ogImg = $('meta[property="og:image"]').attr('content')?.trim() || '';
-  if (ogImg) {
-    registerCandidate(ogImg, `${brandName} featured visual`, 'hero', 1200, 630);
-  }
-
-  $('main img, article img, section img, img').each((_, el) => {
+  // Never use og:image social-share banners as visible hero photos (they contain cropped social card text).
+  // Instead pick real on-page photos/maps inside <main>/<article>/<section>.
+  $('main img, article img, section img').each((_, el) => {
     if (rawCandidates.length >= 8) return;
+    if ($(el).closest('header, nav, footer').length > 0) return;
     const src = $(el).attr('src') || $(el).attr('data-src') || '';
     const alt = $(el).attr('alt') || '';
+    if (/(?:og[-_]?image|social[-_]?card|share[-_]?card|twitter[-_]?card|logo)/i.test(src)) return;
     const w = Number($(el).attr('width')) || 0;
     const h = Number($(el).attr('height')) || 0;
-    if ((w > 0 && w < 80) || (h > 0 && h < 60)) return;
+    if ((w > 0 && w < 120) || (h > 0 && h < 80)) return;
     const role: 'hero' | 'content' = rawCandidates.some((i) => i.role === 'hero') ? 'content' : 'hero';
-    registerCandidate(src, alt, role, w || 960, h || 600);
+    registerCandidate(src, alt, role, w || 960, h || 720);
   });
 
   // Pre-verify candidate images during URL crawl so we NEVER ship broken <img> tags!
   const verifiedImages: VerifiedExtractedImage[] = [];
   if (fetchExternalCss && rawCandidates.length > 0) {
     const checked = await runWithConcurrency(rawCandidates.slice(0, 6), 4, async (cand, idx) => {
-      const bin = await safeFetchImageBinary(cand.originalUrl, { timeoutMs: 4500, maxBytes: 1_500_000 });
+      const bin = await safeFetchImageBinary(cand.originalUrl, { timeoutMs: 5500, maxBytes: 3_000_000 });
       if (!bin.ok || bin.buffer.byteLength < 250) return null;
       const localPath = sanitizeImageFilename(idx, cand.originalUrl, cand.role, bin.contentType);
       return {
@@ -477,7 +618,7 @@ export async function extractBrandAndAssets(params: {
 
   // Extract real proof facts & metrics from the page
   const statLines: string[] = [];
-  $('p, li, h3, h4, strong').each((_, el) => {
+  $('main p, main li, main h3, main h4, main strong').each((_, el) => {
     if (statLines.length >= 6) return;
     const t = cleanTextWithSpaces($(el).html() || $(el).text());
     if (
@@ -503,11 +644,23 @@ export async function extractBrandAndAssets(params: {
   const logoRef = verifiedImages.find((i) => i.role === 'logo') || null;
   const businessType = guessBusinessType(`${titleRaw} ${metaDesc} ${bodyText.slice(0, 3500)}`);
 
+  // Derive a crisp real industry label instead of generic "Service Business" or "Digital Business"
+  const titleSegments = titleRaw
+    .split(/[|\-–—:]/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 4 && s.length <= 42 && s.toLowerCase() !== brandName.toLowerCase());
+  const rawIndustry = (params.inferredIndustry || '').trim();
+  const isGenericIndustry =
+    !rawIndustry || /^(digital business|service business|local specialist services|software & online business|online business)$/i.test(rawIndustry);
+  const resolvedIndustry = !isGenericIndustry
+    ? rawIndustry
+    : titleSegments[0] || (businessType === 'local_service' ? 'Mobile Local Specialists' : 'Specialist Services');
+
   const brandProfile: BrandProfile = {
     brandName,
-    tagline: h1Text.slice(0, 120) || metaDesc.slice(0, 120) || `${brandName} — Trusted ${params.inferredIndustry || 'Services'}`,
+    tagline: h1Text.slice(0, 120) || metaDesc.slice(0, 120) || `${brandName} — ${resolvedIndustry}`,
     summary: params.inferredSummary || metaDesc || `${brandName} (${domain}) official website.`,
-    industry: params.inferredIndustry || (businessType === 'local_service' ? 'Local Specialist Services' : 'Digital Business'),
+    industry: resolvedIndustry,
     businessType,
     primaryColor: palette.primary,
     accentColor: palette.accent,
@@ -520,7 +673,10 @@ export async function extractBrandAndAssets(params: {
     contactEmail,
     contactPhone,
     location: '',
-    sameAsUrls: Array.from(sameAsSet).slice(0, 8),
+    sameAsUrls: Array.from(sameAsSet)
+      .map((u) => extractCleanHttpUrl(u))
+      .filter((u): u is string => Boolean(u))
+      .slice(0, 8),
     proofPoints: statLines,
     testimonials,
     navLinks,

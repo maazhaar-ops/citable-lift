@@ -3,6 +3,7 @@ import {
   ensureAccessiblePrimary,
   idealForegroundFor,
   normalizeBrandSwatch,
+  relativeLuminance,
 } from './brandExtractor.js';
 
 interface PresetTokens {
@@ -49,7 +50,7 @@ function getPresetTokens(preset: DesignPreset, brand: BrandProfile): PresetToken
         inkMuted: '#4b5563',
         radius: '12px',
         radiusLg: '20px',
-        headingFontStack: `"${safeBody}", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`,
+        headingFontStack: `"${safeHeading}", "${safeBody}", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`,
         bodyFontStack: `"${safeBody}", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`,
       };
     case 'bold_studio':
@@ -109,10 +110,16 @@ export function generateSiteStylesheet(brand: BrandProfile, preset: DesignPreset
   const brandAccent = normalizeBrandSwatch(brand.accentColor, '#f59e0b');
   const accentFg = idealForegroundFor(brandAccent);
   const accentLink = ensureAccessiblePrimary(brandAccent, '#ffffff');
+  const brandDarkBase =
+    /^#[0-9a-f]{6}$/i.test(brand.primaryColor) && relativeLuminance(brand.primaryColor) < 0.16
+      ? brand.primaryColor
+      : `color-mix(in srgb, ${brandPrimary} 45%, #0c1017)`;
 
   return `/* Citable Lift — Modern Responsive Brand Design System (${preset}) */
 :root {
   --brand-primary: ${brandPrimary};
+  --brand-dark: ${brandDarkBase};
+  --brand-dark-elevated: color-mix(in srgb, var(--brand-dark) 88%, #ffffff);
   --brand-accent: ${brandAccent};
   --brand-accent-fg: ${accentFg};
   --brand-link: ${accentLink};
@@ -169,7 +176,7 @@ a:hover { color: var(--brand-link); }
   position: sticky;
   top: 0;
   z-index: 50;
-  background: ${t.darkHero ? 'rgba(15, 23, 42, 0.94)' : 'rgba(255, 255, 255, 0.94)'};
+  background: ${t.darkHero ? 'color-mix(in srgb, var(--brand-dark) 95%, transparent)' : 'rgba(255, 255, 255, 0.94)'};
   backdrop-filter: blur(12px);
   border-bottom: 1px solid ${t.darkHero ? 'rgba(255, 255, 255, 0.1)' : 'var(--border-subtle)'};
 }
@@ -189,9 +196,9 @@ a:hover { color: var(--brand-link); }
   text-decoration: none;
   color: ${t.darkHero ? '#ffffff' : 'var(--text-ink)'};
   font-family: var(--font-heading);
-  font-weight: 800;
-  font-size: 1.08rem;
-  letter-spacing: -0.02em;
+  font-weight: 700;
+  font-size: 1.22rem;
+  letter-spacing: 0.005em;
   min-width: 0;
 }
 
@@ -350,7 +357,7 @@ a:hover { color: var(--brand-link); }
   padding: 3.5rem 0 3.25rem;
   background: ${
     t.darkHero
-      ? 'radial-gradient(circle at 88% 12%, color-mix(in srgb, var(--brand-accent) 20%, transparent) 0%, transparent 45%), linear-gradient(155deg, #0b1220 0%, #162235 65%, #1e293b 100%)'
+      ? 'radial-gradient(circle at 88% 12%, color-mix(in srgb, var(--brand-accent) 20%, transparent) 0%, transparent 46%), linear-gradient(155deg, var(--brand-dark) 0%, var(--brand-dark-elevated) 100%)'
       : preset === 'modern_saas'
         ? 'radial-gradient(circle at 85% 10%, color-mix(in srgb, var(--brand-accent) 14%, transparent) 0%, transparent 42%), linear-gradient(180deg, #ffffff 0%, #f1f5f9 100%)'
         : 'radial-gradient(circle at 90% 10%, color-mix(in srgb, var(--brand-accent) 12%, transparent) 0%, transparent 45%), var(--bg-canvas)'
@@ -375,44 +382,44 @@ a:hover { color: var(--brand-link); }
   text-transform: uppercase;
   letter-spacing: 0.09em;
   color: ${t.darkHero ? 'var(--brand-accent)' : 'var(--brand-link)'};
-  background: ${t.darkHero ? 'rgba(255, 255, 255, 0.08)' : 'color-mix(in srgb, var(--brand-accent) 12%, #ffffff)'};
-  border: 1px solid ${t.darkHero ? 'color-mix(in srgb, var(--brand-accent) 40%, transparent)' : 'color-mix(in srgb, var(--brand-accent) 30%, transparent)'};
-  padding: 0.32rem 0.8rem;
+  background: ${t.darkHero ? 'rgba(255, 255, 255, 0.07)' : 'color-mix(in srgb, var(--brand-accent) 12%, #ffffff)'};
+  border: 1px solid ${t.darkHero ? 'color-mix(in srgb, var(--brand-accent) 42%, transparent)' : 'color-mix(in srgb, var(--brand-accent) 30%, transparent)'};
+  padding: 0.34rem 0.85rem;
   border-radius: 999px;
 }
 
 h1, h2, h3 {
   font-family: var(--font-heading);
-  line-height: 1.16;
-  letter-spacing: -0.025em;
+  line-height: 1.12;
+  letter-spacing: -0.015em;
   margin-top: 0;
 }
 
 h1 {
-  font-size: clamp(2rem, 4.3vw, 3.25rem);
-  font-weight: 800;
+  font-size: clamp(2.25rem, 4.8vw, 3.6rem);
+  font-weight: 700;
   color: ${t.darkHero ? '#ffffff' : 'var(--text-ink)'};
-  margin: 1rem 0 1rem;
+  margin: 0.95rem 0 0.9rem;
 }
 
 h2 {
-  font-size: clamp(1.4rem, 2.6vw, 2rem);
+  font-size: clamp(1.5rem, 2.8vw, 2.1rem);
   font-weight: 700;
   color: var(--text-ink);
   margin-bottom: 0.75rem;
 }
 
 h3 {
-  font-size: 1.12rem;
+  font-size: 1.15rem;
   font-weight: 700;
   color: var(--text-ink);
   margin-bottom: 0.45rem;
 }
 
 .hero-subtitle {
-  font-size: 1.08rem;
+  font-size: 1.06rem;
   line-height: 1.6;
-  color: ${t.darkHero ? '#cbd5e1' : 'var(--text-muted)'};
+  color: ${t.darkHero ? 'rgba(245, 245, 244, 0.84)' : 'var(--text-muted)'};
   margin-bottom: 1.65rem;
   max-width: 56ch;
 }
@@ -447,13 +454,13 @@ h3 {
 .btn-primary:hover { color: var(--brand-accent-fg); opacity: 0.94; }
 
 .btn-secondary {
-  background: ${t.darkHero ? 'rgba(255, 255, 255, 0.1)' : 'var(--bg-surface)'};
+  background: ${t.darkHero ? 'rgba(255, 255, 255, 0.08)' : 'var(--bg-surface)'};
   color: ${t.darkHero ? '#ffffff' : 'var(--text-ink)'};
   border: 1px solid ${t.darkHero ? 'rgba(255, 255, 255, 0.22)' : 'var(--border-subtle)'};
 }
 .btn-secondary:hover {
   color: ${t.darkHero ? '#ffffff' : 'var(--text-ink)'};
-  background: ${t.darkHero ? 'rgba(255, 255, 255, 0.16)' : 'var(--bg-surface-alt)'};
+  background: ${t.darkHero ? 'rgba(255, 255, 255, 0.15)' : 'var(--bg-surface-alt)'};
 }
 
 .hero-trust-strip {
@@ -463,15 +470,15 @@ h3 {
   margin-top: 1.5rem;
   padding-top: 1.25rem;
   border-top: 1px solid ${t.darkHero ? 'rgba(255, 255, 255, 0.12)' : 'var(--border-subtle)'};
-  font-size: 0.84rem;
+  font-size: 0.85rem;
   font-weight: 600;
-  color: ${t.darkHero ? '#e2e8f0' : 'var(--text-muted)'};
+  color: ${t.darkHero ? 'rgba(245, 245, 244, 0.9)' : 'var(--text-muted)'};
 }
 
 .hero-trust-item {
   display: inline-flex;
   align-items: center;
-  gap: 0.4rem;
+  gap: 0.45rem;
 }
 
 .trust-check {
@@ -488,22 +495,30 @@ h3 {
   color: var(--brand-accent-fg);
   font-size: 0.72rem;
   font-weight: 800;
-  margin-top: 2px;
 }
 
 /* Hero Right Panel: Real Verified Photo OR Sleek Highlights Card */
 .hero-media {
-  background: ${t.darkHero ? 'rgba(255, 255, 255, 0.06)' : 'var(--bg-surface)'};
-  border: 1px solid ${t.darkHero ? 'rgba(255, 255, 255, 0.14)' : 'var(--border-subtle)'};
+  background: ${t.darkHero ? 'rgba(255, 255, 255, 0.05)' : 'var(--bg-surface)'};
+  border: 1px solid ${t.darkHero ? 'rgba(255, 255, 255, 0.16)' : 'var(--border-subtle)'};
   border-radius: var(--radius-lg);
   overflow: hidden;
-  box-shadow: 0 22px 48px -22px rgba(15, 23, 42, 0.35);
+  box-shadow: 0 24px 50px -24px rgba(0, 0, 0, 0.5);
 }
 
 .hero-media img {
   width: 100%;
   aspect-ratio: 4 / 3;
   object-fit: cover;
+}
+
+.hero-media-caption {
+  padding: 0.7rem 1rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: ${t.darkHero ? 'rgba(245, 245, 244, 0.82)' : 'var(--text-muted)'};
+  background: ${t.darkHero ? 'rgba(0, 0, 0, 0.28)' : 'var(--bg-surface-alt)'};
+  border-top: 1px solid ${t.darkHero ? 'rgba(255, 255, 255, 0.08)' : 'var(--border-subtle)'};
 }
 
 .hero-summary-panel {
@@ -877,18 +892,18 @@ tbody tr:last-child td { border-bottom: none; }
 .site-footer {
   margin-top: 3.5rem;
   padding: 3rem 0 2rem;
-  background: #0f172a;
-  color: #cbd5e1;
+  background: var(--brand-dark);
+  color: rgba(245, 245, 244, 0.78);
   font-size: 0.9rem;
 }
 
 .site-footer strong {
   color: #ffffff;
-  font-size: 0.95rem;
+  font-size: 0.98rem;
 }
 
 .site-footer a {
-  color: #cbd5e1;
+  color: rgba(245, 245, 244, 0.82);
   text-decoration: none;
 }
 .site-footer a:hover {
@@ -920,7 +935,7 @@ tbody tr:last-child td { border-bottom: none; }
   align-items: center;
   gap: 0.75rem;
   font-size: 0.8rem;
-  color: #94a3b8;
+  color: rgba(245, 245, 244, 0.58);
 }
 
 .footer-utility-links {

@@ -1,6 +1,28 @@
 import type { BrandProfile, UpgradedPageBlueprint } from '../../shared/types.js';
+import { extractCleanHttpUrl, formatPhoneDisplay, trimToCompleteSentence } from './brandExtractor.js';
 import { LEGAL_PATH_RE } from './crawler.js';
 import { buildGoogleFontsLink } from './designSystem.js';
+
+function formatSocialLinkLabel(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.replace(/^www\./, '').toLowerCase();
+    const handle = u.pathname.replace(/^\/+|\/+$/g, '').split('/').pop() || '';
+    if (host.includes('instagram.com')) return handle ? `Instagram (@${handle})` : 'Instagram';
+    if (host.includes('linkedin.com')) return 'LinkedIn';
+    if (host.includes('facebook.com')) return 'Facebook';
+    if (host === 'x.com' || host.includes('twitter.com')) return handle ? `X (@${handle})` : 'X (Twitter)';
+    if (host.includes('youtube.com')) return 'YouTube';
+    if (host.includes('tiktok.com')) return handle ? `TikTok (${handle})` : 'TikTok';
+    if (host.includes('github.com')) return 'GitHub';
+    if (host.includes('trustpilot.com')) return 'Trustpilot Reviews';
+    if (host.includes('yelp.com')) return 'Yelp Reviews';
+    if (host.includes('g.page') || host.includes('google.com')) return 'Google Business Profile';
+    return host;
+  } catch {
+    return rawUrl;
+  }
+}
 
 function escapeHtml(text: string): string {
   return text
@@ -9,6 +31,18 @@ function escapeHtml(text: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function formatRichBulletHtml(bullet: string): string {
+  const colonIdx = bullet.indexOf(':');
+  if (colonIdx >= 3 && colonIdx <= 42 && !/^https?:/i.test(bullet)) {
+    const lead = bullet.slice(0, colonIdx).trim();
+    const rest = bullet.slice(colonIdx + 1).trim();
+    if (lead && rest) {
+      return `<strong>${escapeHtml(lead)}:</strong> ${escapeHtml(rest)}`;
+    }
+  }
+  return escapeHtml(bullet);
 }
 
 function escapeXml(text: string): string {
@@ -43,8 +77,7 @@ export function clampMetaDescription(rawDesc: string, brandName: string, fallbac
     d = `${d} ${extra} Explore transparent details, services, and answers from ${brandName}.`.replace(/\s+/g, ' ').trim();
   }
   if (d.length > 158) {
-    d = d.slice(0, 155).replace(/\s+\S*$/, '').trim();
-    if (!/[.!?]$/.test(d)) d += '.';
+    d = trimToCompleteSentence(d, 158);
   }
   return d;
 }
@@ -129,9 +162,16 @@ export function renderUpgradedPageHtml(params: {
   const dateOnly = updatedDateIso.slice(0, 10);
   const fontsUrl = buildGoogleFontsLink(brand);
 
+  const cleanSameAs = Array.from(
+    new Set(
+      brand.sameAsUrls
+        .map((u) => extractCleanHttpUrl(u))
+        .filter((u): u is string => Boolean(u))
+    )
+  );
   const sameAs =
-    brand.sameAsUrls.length > 0
-      ? brand.sameAsUrls
+    cleanSameAs.length > 0
+      ? cleanSameAs
       : [`https://www.linkedin.com/company/${brand.brandName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`];
 
   const orgType = brand.businessType === 'local_service' ? 'LocalBusiness' : 'Organization';
@@ -248,13 +288,16 @@ export function renderUpgradedPageHtml(params: {
     ? `<img src="${escapeHtml(`${prefix}${logoAssetLocalPath}`)}" alt="${escapeHtml(`${brand.brandName} logo`)}" width="120" height="34" loading="eager" />`
     : `<span class="brand-badge-icon" aria-hidden="true">${escapeHtml(initials)}</span>`;
 
-  const headerCtaHref = brand.contactPhone
-    ? `tel:${brand.contactPhone.replace(/[^+\d]/g, '')}`
+  const formattedPhone = brand.contactPhone ? formatPhoneDisplay(brand.contactPhone) : '';
+  const phoneDial = brand.contactPhone ? brand.contactPhone.replace(/[^+\d]/g, '') : '';
+
+  const headerCtaHref = phoneDial
+    ? `tel:${phoneDial}`
     : brand.contactEmail
       ? `mailto:${brand.contactEmail}`
       : '#faq';
-  const headerCtaLabel = brand.contactPhone
-    ? `Call ${brand.contactPhone}`
+  const headerCtaLabel = formattedPhone
+    ? `Call ${formattedPhone}`
     : brand.contactEmail
       ? 'Get a Quote'
       : 'Common Questions';
@@ -278,14 +321,15 @@ export function renderUpgradedPageHtml(params: {
     return matched ? resolveHrefFromFile(blueprint.filePath, matched.filePath) : '#overview';
   };
 
-  // Hero right column: verified real photo OR sleek quick-services & direct contact card (no duplicate bullets!)
-  const quickServices = navPages.filter((n) => n.path !== '/' && !LEGAL_PATH_RE.test(n.path)).slice(0, 4);
+  // Hero right column: verified real photo (homepage) OR sleek direct-help & core services card (subpages / photo-less sites)
+  const quickServices = navPages.filter((n) => n.path !== '/' && n.path !== blueprint.path && !LEGAL_PATH_RE.test(n.path)).slice(0, 4);
   const heroRightHtml = heroImgSrc
-    ? `<div class="hero-media">
-              <img src="${escapeHtml(heroImgSrc)}" alt="${escapeHtml(blueprint.heroImageAlt || `${brand.brandName} service photo`)}" width="960" height="720" loading="eager" />
-            </div>`
+    ? `<figure class="hero-media" style="margin:0">
+              <img src="${escapeHtml(heroImgSrc)}" alt="${escapeHtml(blueprint.heroImageAlt || `${brand.brandName} service overview`)}" width="960" height="720" loading="eager" />
+              ${blueprint.heroImageAlt ? `<figcaption class="hero-media-caption">${escapeHtml(blueprint.heroImageAlt)}</figcaption>` : ''}
+            </figure>`
     : `<div class="hero-summary-panel">
-              <div class="hero-summary-title">${quickServices.length >= 2 ? 'Core Services' : `Why Choose ${escapeHtml(brand.brandName)}`}</div>
+              <div class="hero-summary-title">${quickServices.length >= 2 ? (blueprint.path === '/' ? 'Core Services' : 'Other Services We Cover') : `Why Choose ${escapeHtml(brand.brandName)}`}</div>
               <ul class="hero-summary-list">
                 ${
                   quickServices.length >= 2
@@ -305,9 +349,9 @@ export function renderUpgradedPageHtml(params: {
                 }
               </ul>
               ${
-                brand.contactPhone || brand.contactEmail
+                formattedPhone || brand.contactEmail
                   ? `<div class="hero-contact-box">
-                ${brand.contactPhone ? `<a href="tel:${escapeHtml(brand.contactPhone.replace(/[^+\d]/g, ''))}">Direct Line: ${escapeHtml(brand.contactPhone)}</a>` : ''}
+                ${formattedPhone ? `<a href="tel:${escapeHtml(phoneDial)}">Direct Line: ${escapeHtml(formattedPhone)}</a>` : ''}
                 ${brand.contactEmail ? `<a href="mailto:${escapeHtml(brand.contactEmail)}">${escapeHtml(brand.contactEmail)}</a>` : ''}
               </div>`
                   : ''
@@ -343,14 +387,26 @@ export function renderUpgradedPageHtml(params: {
           <div class="info-card">
             <span class="info-card-step" aria-hidden="true">0${idx + 1}</span>
             <h2>${escapeHtml(sec.questionHeading)}</h2>
-            <p>${escapeHtml(sec.introParagraph)}</p>
+            ${sec.introParagraph ? `<p>${escapeHtml(sec.introParagraph)}</p>` : ''}
             <ul>
-              ${sec.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join('\n              ')}
+              ${sec.bullets.map((b) => `<li>${formatRichBulletHtml(b)}</li>`).join('\n              ')}
             </ul>
             ${sec.calloutStat && !isPlaceholderLike(sec.calloutStat) ? `<div class="stat-callout">${escapeHtml(sec.calloutStat)}</div>` : ''}
           </div>`
     )
     .join('\n');
+
+  // Avoid echoing identical 2-word hero trust chips in the At a Glance Key Takeaways box right underneath
+  const allShortHeroPills = blueprint.keyTakeaways.every((k) => k.length <= 34);
+  const overviewTakeaways =
+    allShortHeroPills && blueprint.sections.length > 0
+      ? blueprint.sections
+          .flatMap((s) => s.bullets.slice(0, 2))
+          .map((b) => trimToCompleteSentence(b, 160))
+          .filter(Boolean)
+          .slice(0, 3)
+      : blueprint.keyTakeaways;
+  const resolvedOverviewTakeaways = overviewTakeaways.length >= 2 ? overviewTakeaways : blueprint.keyTakeaways;
 
   const tableCols =
     blueprint.comparisonTable.columns.length >= 2
@@ -387,17 +443,12 @@ export function renderUpgradedPageHtml(params: {
     )
     .join('\n');
 
-  const socialFooterLinks = brand.sameAsUrls
+  const socialFooterLinks = cleanSameAs
     .slice(0, 5)
-    .map((u) => {
-      let hostLabel = u;
-      try {
-        hostLabel = new URL(u).hostname.replace(/^www\./, '');
-      } catch {
-        // ignore
-      }
-      return `<li><a href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">${escapeHtml(hostLabel)}</a></li>`;
-    })
+    .map(
+      (u) =>
+        `<li><a href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">${escapeHtml(formatSocialLinkLabel(u))}</a></li>`
+    )
     .join('\n            ');
 
   return `<!doctype html>
@@ -491,16 +542,16 @@ ${JSON.stringify(jsonLdGraph, null, 2)}
             <p class="answer-first-copy">${escapeHtml(safeAnswerFirst)}</p>
           </div>
           <div class="overview-highlights">
-            <div class="overview-highlights-title">Key Takeaways</div>
+            <div class="overview-highlights-title">What to Expect</div>
             <ul class="takeaway-list">
-              ${blueprint.keyTakeaways.map((item) => `<li>${escapeHtml(item)}</li>`).join('\n              ')}
+              ${resolvedOverviewTakeaways.map((item) => `<li>${formatRichBulletHtml(item)}</li>`).join('\n              ')}
             </ul>
           </div>
         </section>
 
         ${metricsHtml}
 
-        <section class="content-section" aria-label="Services and process">
+        <section id="services" class="content-section" aria-label="Services and process">
           <div class="section-card-grid">
             ${sectionsHtml}
           </div>
@@ -573,7 +624,7 @@ ${JSON.stringify(jsonLdGraph, null, 2)}
         <div>
           <strong>${escapeHtml(brand.brandName)}</strong>
           <p>${escapeHtml(brand.summary)}</p>
-          ${brand.contactPhone ? `<p>Phone: <a href="tel:${escapeHtml(brand.contactPhone.replace(/[^+\d]/g, ''))}">${escapeHtml(brand.contactPhone)}</a></p>` : ''}
+          ${formattedPhone ? `<p>Phone: <a href="tel:${escapeHtml(phoneDial)}">${escapeHtml(formattedPhone)}</a></p>` : ''}
           ${brand.contactEmail ? `<p>Email: <a href="mailto:${escapeHtml(brand.contactEmail)}">${escapeHtml(brand.contactEmail)}</a></p>` : ''}
         </div>
         <div>

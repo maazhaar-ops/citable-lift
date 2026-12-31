@@ -100,11 +100,23 @@ export function ConfigureUpgradeView({
   function addSocialUrl() {
     const trimmed = newSocialUrl.trim();
     if (!trimmed) return;
-    const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
-    if (!brand.sameAsUrls.includes(normalized)) {
-      setBrand({ ...brand, sameAsUrls: [...brand.sameAsUrls, normalized] });
+    const embedded = trimmed.match(/https?:\/\/[^\s<>"')]+/i);
+    const candidate = embedded
+      ? embedded[0]
+      : /^https?:\/\//i.test(trimmed)
+        ? trimmed
+        : `https://${trimmed}`;
+    try {
+      const parsed = new URL(candidate);
+      if (!parsed.hostname || !parsed.hostname.includes('.')) return;
+      const clean = parsed.toString().replace(/\/+$/, '');
+      if (!brand.sameAsUrls.includes(clean)) {
+        setBrand({ ...brand, sameAsUrls: [...brand.sameAsUrls, clean] });
+      }
+      setNewSocialUrl('');
+    } catch {
+      // ignore invalid URL text
     }
-    setNewSocialUrl('');
   }
 
   function addProofPoint() {
